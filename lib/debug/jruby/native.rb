@@ -133,12 +133,16 @@ module DEBUGGER__
 
     def self.__jvmti_stack_end
       frames = __jvmti_clean_frames
-      # Spike output proving full-stack capture with per-frame locals.
-      $stderr.puts "[jvmti] stack @ #{@jvmti_stop[:file]}:#{@jvmti_stop[:line]} (#{frames.size} ruby frames)"
-      frames.each_with_index do |f, i|
-        locs = f[:locals].reject { |k, _| k == 'self' }
-                         .map { |k, v| "#{k}=#{v.inspect}" }.join(', ')
-        $stderr.puts "  ##{i} #{f[:name]} at #{f[:file]}:#{f[:line]}  {#{locs}}"
+      # Spike demonstration of full-stack capture with per-frame locals. M5 routes
+      # `frames` into the real suspend/console flow; until then only print under
+      # $DEBUG so it doesn't spam stderr.
+      if $DEBUG
+        $stderr.puts "[jvmti] stack @ #{@jvmti_stop[:file]}:#{@jvmti_stop[:line]} (#{frames.size} ruby frames)"
+        frames.each_with_index do |f, i|
+          locs = f[:locals].reject { |k, _| k == 'self' }
+                           .map { |k, v| "#{k}=#{v.inspect}" }.join(', ')
+          $stderr.puts "  ##{i} #{f[:name]} at #{f[:file]}:#{f[:line]}  {#{locs}}"
+        end
       end
       frames
     rescue Exception => e # rubocop:disable Lint/RescueException

@@ -37,6 +37,11 @@ static void check(jvmtiError err, const char *what) {
     }
 }
 
+/* Swallow any pending JNI exception (callbacks must not leave one set). */
+static inline void clear_ex(JNIEnv *jni) {
+    if (jni->ExceptionCheck()) jni->ExceptionClear();
+}
+
 /* Map a bytecode location to its Ruby line via the method's line-number table. */
 static int line_for(jvmtiEnv *jvmti, jmethodID m, jlocation loc) {
     jint c = 0; jvmtiLineNumberEntry *t = NULL;
@@ -74,7 +79,7 @@ static void report_locals(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread, jint dep
             if (jvmti->GetLocalObject(thread, depth, vt[k].slot, &val) == JVMTI_ERROR_NONE) {
                 jstring jn = jni->NewStringUTF(vt[k].name);
                 jni->CallStaticVoidMethod(bridge, onLocal, (jint)depth, jn, val);
-                if (jni->ExceptionCheck()) jni->ExceptionClear();
+                clear_ex(jni);
                 jni->DeleteLocalRef(jn);
                 if (val) jni->DeleteLocalRef(val);
             }
@@ -156,7 +161,7 @@ cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
        per-frame locals — entirely from JVMTI, on the user thread, no deadlock. */
     {
         jclass bridge = jni->FindClass("org/ruby/debug/jvmti/AgentBridge");
-        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        clear_ex(jni);
         jmethodID onFrame = bridge ? jni->GetStaticMethodID(
             bridge, "onFrame", "(ILjava/lang/String;ILjava/lang/String;)V") : NULL;
         jmethodID onLocal = bridge ? jni->GetStaticMethodID(
@@ -165,7 +170,7 @@ cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
             bridge, "onStackBegin", "(Ljava/lang/String;I)V") : NULL;
         jmethodID onEnd = bridge ? jni->GetStaticMethodID(
             bridge, "onStackEnd", "()V") : NULL;
-        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        clear_ex(jni);
 
         if (bridge && onHit) {
             jstring f = jni->NewStringUTF(g_target_file);
@@ -186,7 +191,7 @@ cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
                     jstring jf = jni->NewStringUTF(fbuf);
                     jstring jm = jni->NewStringUTF(mn ? mn : "");
                     jni->CallStaticVoidMethod(bridge, onFrame, (jint)d, jf, (jint)line, jm);
-                    if (jni->ExceptionCheck()) jni->ExceptionClear();
+                    clear_ex(jni);
                     jni->DeleteLocalRef(jf); jni->DeleteLocalRef(jm);
                 }
                 if (mn) jvmti->Deallocate((unsigned char *)mn);
@@ -195,7 +200,7 @@ cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
         }
 
         if (bridge && onEnd) jni->CallStaticVoidMethod(bridge, onEnd);
-        if (jni->ExceptionCheck()) jni->ExceptionClear();
+        clear_ex(jni);
     }
     if (mname) jvmti->Deallocate((unsigned char *)mname);
     if (ti.name) jvmti->Deallocate((unsigned char *)ti.name);

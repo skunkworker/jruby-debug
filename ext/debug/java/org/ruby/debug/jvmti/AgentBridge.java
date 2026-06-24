@@ -2,7 +2,6 @@ package org.ruby.debug.jvmti;
 
 import org.jruby.Ruby;
 import org.jruby.RubyModule;
-import org.jruby.runtime.ThreadContext;
 import org.jruby.runtime.builtin.IRubyObject;
 
 /**
@@ -17,12 +16,23 @@ import org.jruby.runtime.builtin.IRubyObject;
 public final class AgentBridge {
     private AgentBridge() {}
 
-    private static void call(String method, IRubyObject[] args) {
+    // Invoke DEBUGGER__.<method> with raw args, converting String/Integer to
+    // Ruby objects (IRubyObject passed through, anything else -> nil).
+    private static void call(String method, Object... rawArgs) {
         try {
             Ruby runtime = Ruby.getGlobalRuntime();
             if (runtime == null) return;
             RubyModule debugger = runtime.getModule("DEBUGGER__");
             if (debugger == null) return;
+            IRubyObject[] args = new IRubyObject[rawArgs.length];
+            for (int i = 0; i < rawArgs.length; i++) {
+                Object a = rawArgs[i];
+                if (a instanceof IRubyObject) args[i] = (IRubyObject) a;
+                else if (a instanceof String)  args[i] = runtime.newString((String) a);
+                else if (a instanceof Integer) args[i] = runtime.newFixnum((Integer) a);
+                else if (a instanceof Long)    args[i] = runtime.newFixnum((Long) a);
+                else                           args[i] = runtime.getNil();
+            }
             debugger.callMethod(runtime.getCurrentContext(), method, args);
         } catch (Throwable t) {
             // Never let an exception propagate back into the JVMTI callback.
@@ -32,26 +42,21 @@ public final class AgentBridge {
 
     /** Stop point reached at file:line; begins a fresh stack report. */
     public static void onStackBegin(String file, int line) {
-        Ruby r = Ruby.getGlobalRuntime();
-        call("__jvmti_stack_begin", new IRubyObject[]{ r.newString(file), r.newFixnum(line) });
+        call("__jvmti_stack_begin", file, line);
     }
 
     /** One Ruby frame: stack depth, source file, line, method name. */
     public static void onFrame(int depth, String file, int line, String method) {
-        Ruby r = Ruby.getGlobalRuntime();
-        call("__jvmti_frame", new IRubyObject[]{
-            r.newFixnum(depth), r.newString(file), r.newFixnum(line), r.newString(method) });
+        call("__jvmti_frame", depth, file, line, method);
     }
 
     /** One Ruby local of the current frame: the live IRubyObject from its slot. */
     public static void onLocal(int depth, String name, Object value) {
-        Ruby r = Ruby.getGlobalRuntime();
-        IRubyObject v = (value instanceof IRubyObject) ? (IRubyObject) value : r.getNil();
-        call("__jvmti_frame_local", new IRubyObject[]{ r.newFixnum(depth), r.newString(name), v });
+        call("__jvmti_frame_local", depth, name, value);
     }
 
     /** Stack report complete; the debugger may now stop. */
     public static void onStackEnd() {
-        call("__jvmti_stack_end", new IRubyObject[]{});
+        call("__jvmti_stack_end");
     }
 }
