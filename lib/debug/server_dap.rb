@@ -1,7 +1,13 @@
 # frozen_string_literal: true
 
 require 'json'
-require 'irb/completion'
+# irb/completion pulls in prism, which may be unavailable (e.g. some JRuby
+# setups). It is only needed for the DAP `completions` request, so make it
+# optional and degrade tab-completion rather than failing to start DAP.
+begin
+  require 'irb/completion'
+rescue LoadError
+end
 require 'tmpdir'
 require 'fileutils'
 
@@ -981,7 +987,7 @@ module DEBUGGER__
         fid, text = args
         frame = get_frame(fid)
 
-        if (b = frame&.binding) && word = text&.split(/[\s\{]/)&.last
+        if defined?(IRB::InputCompletor) && (b = frame&.binding) && word = text&.split(/[\s\{]/)&.last
           words = IRB::InputCompletor::retrieve_completion_data(word, bind: b).compact
         end
 

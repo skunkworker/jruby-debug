@@ -494,6 +494,25 @@ module DEBUGGER__
       super()
     end
 
+    # CRuby uses Socket.unix_server_loop; JRuby's implementation of it rejects
+    # PF_UNIX addresses ("not an INET or INET6 address"), so use UNIXServer there.
+    # Same yield contract: |sock, client_address|, one connection at a time.
+    def unix_domain_server_loop path, &block
+      if RUBY_ENGINE == 'jruby'
+        server = UNIXServer.new(path)
+        begin
+          while (sock = server.accept)
+            block.call(sock, sock.getpeername)
+          end
+        ensure
+          server.close
+          File.unlink(path) rescue nil
+        end
+      else
+        Socket.unix_server_loop(path, &block)
+      end
+    end
+
     def accept
       super # for fork
 
@@ -509,7 +528,7 @@ module DEBUGGER__
       vscode_setup @sock_path if CONFIG[:open] == 'vscode'
 
       begin
-        Socket.unix_server_loop @sock_path do |sock, client|
+        unix_domain_server_loop @sock_path do |sock, client|
           @sock_for_fork = sock
           @client_addr = client
 

@@ -72,6 +72,13 @@ debugger on CRuby cannot match, *without* `--debug`. These work through the
   agent.
 * **Backtrace parameter values** (`Klass#meth(arg=val)`) are shown, derived from
   the receiver's method signature paired with the JVMTI-captured locals.
+* **DAP (VS Code) works.** A JVMTI stop flows through the gem's DAP front-end:
+  `rdbg --open app.rb` lets VS Code attach and a breakpoint produces a `stopped`
+  event with a stack trace and per-frame variables (incl. outer frames). Two
+  JRuby fixes make this work: the DAP server uses `UNIXServer` (JRuby's
+  `Socket.unix_server_loop` rejects PF_UNIX sockets), and `irb/completion` is
+  optional (it pulls in `prism`, which some JRuby setups lack -- only REPL
+  tab-completion is lost).
 
 The pieces:
 
