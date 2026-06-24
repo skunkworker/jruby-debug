@@ -29,7 +29,10 @@ Gem::Specification.new do |spec|
 
   # On JRuby there is no C extension; ship the prebuilt Java extension (jar)
   # instead and build it with the `java`-platform gem. Set BUILD_JAVA_GEM to
-  # produce the java-platform gem from any engine.
+  # produce the java-platform gem from any engine. The optional native JVMTI
+  # agent ships as source (ext/debug/jvmti/) and is built on demand by
+  # DEBUGGER__::JVMTI::AgentBuilder (see exe/rdbg / JRUBY.md), so no per-platform
+  # binary is packaged.
   if RUBY_PLATFORM == 'java' || ENV['BUILD_JAVA_GEM']
     spec.platform   = 'java'
     spec.files     += ['lib/debug/debug.jar']

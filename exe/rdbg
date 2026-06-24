@@ -44,10 +44,8 @@ when :start
   #     `--debug` to receive line events.
   jruby_flags = []
   if RUBY_ENGINE == 'jruby'
-    ext = RbConfig::CONFIG['host_os'] =~ /darwin/ ? 'dylib' : 'so'
-    agent = ENV['RUBY_DEBUG_JVMTI_AGENT'] ||
-            ['', '../../tmp/'].map { |p| File.join(libpath, "#{p}libdebug_jvmti.#{ext}") }
-                              .find { |f| File.exist?(f) }
+    require_relative '../lib/debug/jruby/agent_builder'
+    agent = DEBUGGER__::JVMTI::AgentBuilder.ensure! rescue nil
     if agent && File.exist?(agent)
       jruby_flags = ["-J-agentpath:#{File.expand_path(agent)}", '-Xjit.threshold=0']
     else

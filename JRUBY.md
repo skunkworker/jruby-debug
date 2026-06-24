@@ -94,14 +94,17 @@ The pieces:
 Build and run:
 
 ```console
-$ jruby -S rake compile_agent     # builds tmp/libdebug_jvmti.{dylib,so} (needs a JDK + C++)
-$ rdbg your_script.rb             # rdbg auto-injects -J-agentpath + -Xjit.threshold=0 on JRuby
+$ rdbg your_script.rb             # zero-config: builds + loads the agent on JRuby
 ```
 
-`rdbg` auto-detects the agent (next to `lib/debug/`, in `tmp/`, or via
-`RUBY_DEBUG_JVMTI_AGENT`); if absent it falls back to the TracePoint tier and
-adds `--debug` automatically. **`-Xjit.threshold=0`** force-compiles Ruby methods
-so they carry JVM line/local tables.
+On JRuby, `rdbg` resolves the agent via `DEBUGGER__::JVMTI::AgentBuilder`: a
+prebuilt one (next to `lib/debug/`, in `tmp/`, or `RUBY_DEBUG_JVMTI_AGENT`), a
+previously-cached build (`$XDG_CACHE_HOME/debug/`), or it **builds it on demand**
+from the source shipped in the gem (needs a C++ compiler + a JDK with `jvmti.h`).
+It then relaunches with `-J-agentpath:… -Xjit.threshold=0` (the latter
+force-compiles Ruby methods so they carry JVM line/local tables). If the agent
+can't be built, `rdbg` falls back to the TracePoint tier and adds `--debug`
+automatically. To prebuild explicitly: `jruby -S rake compile_agent`.
 
 JVMTI-tier limitations: lines in **interpreted** code (small/required-file
 methods JRuby never compiles to JVM bytecode) have no JVM location, so a

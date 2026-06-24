@@ -33,36 +33,16 @@ module DEBUGGER__
       RUBY_ENGINE == 'jruby'
     end
 
-    # Prefer a JDK that actually ships jvmti.h: $JAVA_HOME (CI installs a full
-    # JDK) first, then JRuby's own java.home (often a JRE without headers).
-    def java_home
-      return @java_home if defined?(@java_home)
-      candidates = [ENV['JAVA_HOME'], (java.lang.System.getProperty('java.home') if jruby?)].compact
-      @java_home = candidates.find { |h| File.exist?(File.join(h, 'include', 'jvmti.h')) } || candidates.first
-    end
-
     # Build the agent once into tmp/, reuse it. Returns the dylib/so path, or nil
-    # if it cannot be built (no compiler / no headers) -> tests omit.
+    # if it cannot be built (no compiler / no headers) -> tests omit. Uses the
+    # shared AgentBuilder so the build recipe isn't duplicated here.
     def agent_lib
       return @agent_lib if defined?(@agent_lib)
-      @agent_lib = build_agent
-    end
-
-    def build_agent
-      return nil unless jruby? && java_home && File.exist?(AGENT_SRC)
-      darwin = RbConfig::CONFIG['host_os'] =~ /darwin/
-      ext = darwin ? 'dylib' : 'so'
-      incdir = darwin ? 'darwin' : 'linux'
-      out = File.join(REPO, 'tmp', "libdebug_jvmti.#{ext}")
-      FileUtils.mkdir_p(File.dirname(out))
-      inc1 = File.join(java_home, 'include')
-      inc2 = File.join(inc1, incdir)
-      return nil unless File.exist?(File.join(inc1, 'jvmti.h'))
-      cc = ENV['CC'] || 'cc'
-      cmd = [cc, '-x', 'c++', '-std=c++11', '-shared', '-fPIC',
-             "-I#{inc1}", "-I#{inc2}", '-o', out, AGENT_SRC]
-      ok = system(*cmd, out: File::NULL, err: File::NULL)
-      ok && File.exist?(out) ? out : nil
+      @agent_lib =
+        if jruby?
+          require_relative '../../lib/debug/jruby/agent_builder'
+          DEBUGGER__::JVMTI::AgentBuilder.build(File.join(REPO, 'tmp', "libdebug_jvmti.#{DEBUGGER__::JVMTI::AgentBuilder.ext}"))
+        end
     end
 
     # Standard preload prelude: require the gem so DEBUGGER__::JVMTI is set up

@@ -418,6 +418,9 @@ module DEBUGGER__
 
       if @iseq
         "#{generate_label("Line")} #{@path}:#{@line} (#{@type})#{oneshot}" + super
+      elsif @jvmti_bp_id && DEBUGGER__::JVMTI.bound?(@jvmti_bp_id)
+        # JVMTI tier: bound to JVM bytecode (no iseq, but not pending).
+        "#{generate_label("Line")} #{@path}:#{@line}#{oneshot}" + super
       else
         "#{generate_label("Line (pending)")} #{@path}:#{@line}#{oneshot}" + super
       end
