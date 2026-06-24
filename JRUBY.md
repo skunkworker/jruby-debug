@@ -128,6 +128,49 @@ enclosing line and block parameters are not captured, so block-local conditions
 don't evaluate (use a method-level line). Stop-the-world for other threads and
 per-platform agent packaging are not yet done (M6.4–M6.5).
 
+### DAP / VS Code
+
+The JVMTI tier works through the gem's **DAP front-end**, so VS Code (or any DAP
+client) can debug JRuby — not just the CLI console. A JVMTI breakpoint flows all
+the way through DAP: a `stopped` event, a `stackTrace` of the Ruby frames, and
+per-frame `variables` (including **outer** frames), driven by the same agent stop
+that feeds the console.
+
+Run it like CRuby:
+
+```console
+$ rdbg --open your_script.rb       # opens a DAP server; attach from VS Code
+```
+
+`rdbg --open` auto-injects the JVMTI agent on JRuby (same as plain `rdbg`), opens
+the DAP server, and the program runs until a breakpoint set by the client fires.
+Verified end-to-end (`test/jruby/jvmti_dap_test.rb`): set a breakpoint via the DAP
+`setBreakpoints` request, run, and the stop reports `reason: "breakpoint"`, the
+stopped frame in `stackTrace`, and its locals in `variables` (e.g. `a=3`, `b=4`).
+
+Two JRuby-specific fixes were needed (they were blocking **all** DAP on JRuby, not
+just the JVMTI tier):
+
+* **UNIX-domain-socket server** (`lib/debug/server.rb`): the gem used
+  `Socket.unix_server_loop`, which on JRuby raises
+  `TypeError: not an INET or INET6 address` for a `PF_UNIX` socket. The new
+  `unix_domain_server_loop` uses `UNIXServer` on JRuby (same
+  `|sock, client_address|` yield contract, one connection at a time) and keeps
+  `Socket.unix_server_loop` on CRuby. This unblocks the default `rdbg --open`
+  (UNIX socket); a TCP port (`rdbg --open --port=N`) already worked.
+* **Optional `irb/completion`** (`lib/debug/server_dap.rb`): `require
+  'irb/completion'` pulls in `prism`, which some JRuby setups don't ship, crashing
+  the DAP server thread on load. It's now `require`d under `rescue LoadError`, and
+  its only use — the DAP `completions` request (REPL tab-completion) — is guarded
+  with `defined?(IRB::InputCompletor)`. Only tab-completion degrades when `prism`
+  is absent; everything else (stops, stack, variables, stepping) works.
+
+Both fixes are engine-guarded, so CRuby's DAP path is unchanged (its UNIX-socket
+protocol tests still pass). Stepping, conditional/oneshot breakpoints, and the
+interpreted-line and stop-the-world limitations above apply over DAP too. The
+console-only `binding.break` gap (above) also applies — set a `b file:line`
+breakpoint from the client instead.
+
 ## Architecture
 
 * `lib/debug/frame_info.rb` selects the native backend by `RUBY_ENGINE`: the C
