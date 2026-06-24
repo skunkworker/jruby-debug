@@ -306,8 +306,8 @@ module DEBUGGER__
     # real console; `bt` lists the user frames, `p` reads the current frame.
     def test_console_breakpoint_backtrace_and_locals
       out = run_console(APP, %w[bt p\ m c])
-      assert_match(/#0\s+.*inner at .*:4/, out, out)
-      assert_match(/#1\s+.*outer at .*:9/, out, out)
+      assert_match(/#0\s+.*inner.*at .*:4/, out, out)
+      assert_match(/#1\s+.*outer.*at .*:9/, out, out)
       assert_match(/=>\s*6\b/, out, "p m should be 6\n#{out}")
       assert_match(/RESULT=61/, out, out)
     end
@@ -344,6 +344,29 @@ module DEBUGGER__
       assert_match(/=>\s*5\b/, out, "outer frame n should be 5 after up\n#{out}")
       assert_match(/=>\s*6\b/, out, "down should return to inner (m=6)\n#{out}")
       assert_match(/RESULT=61/, out, out)
+    end
+
+    # Backtraces show method parameter values (Klass#meth(arg=val)) derived from
+    # the receiver's signature + JVMTI-captured locals.
+    def test_console_backtrace_parameter_values
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        class Calc
+          def inner(m)
+            product = m * 10
+            product + 1
+          end
+          def outer(n)
+            inner(n + 1)
+          end
+        end
+        DEBUGGER__::SESSION.add_line_breakpoint(__FILE__, 5)
+        puts "R=\#{Calc.new.outer(5)}"
+      APP
+      out = run_console(app, %w[bt c])
+      assert_match(/#inner\(m=6\)/, out, "inner frame should show m=6\n#{out}")
+      assert_match(/#outer\(n=5\)/, out, "outer frame should show n=5\n#{out}")
     end
 
     # A method/loop app for conditional + oneshot breakpoints.

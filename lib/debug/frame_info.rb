@@ -183,8 +183,12 @@ module DEBUGGER__
     end
 
     def iseq_parameters_info
-      # No iseq (e.g. JRuby) means no parameter introspection on the frame.
-      return nil unless iseq
+      unless iseq
+        # Iseq-less frame: JVMTI frames can still reflect parameters; other
+        # iseq-less frames (e.g. CRuby C frames) keep the old nil result.
+        info = jvmti_parameters_info
+        return info.empty? ? nil : info
+      end
 
       case frame_type
       when :block, :method
@@ -195,8 +199,9 @@ module DEBUGGER__
     end
 
     def parameters_info
-      # No iseq (e.g. JRuby): no parameter introspection available.
-      return [] unless iseq
+      # No iseq (e.g. JRuby): derive parameters from the receiver's method
+      # signature matched against the JVMTI-captured locals.
+      return jvmti_parameters_info if iseq.nil?
 
       vars = iseq.parameters_symbols
       vars.map{|var|
@@ -206,6 +211,33 @@ module DEBUGGER__
           nil
         end
       }.compact
+    end
+
+    # JRuby JVMTI tier: there is no iseq, but a method frame carries its receiver
+    # (self), method name (_callee) and the captured locals. Reflect the method's
+    # parameter names and pair each with its captured value so backtraces show
+    # `Klass#meth(arg=val)` like CRuby. Best-effort: returns [] if the method
+    # can't be reflected (e.g. top-level <main>, BasicObject receivers).
+    def jvmti_parameters_info
+      lvars = self._local_variables
+      return [] unless lvars && !lvars.empty?
+      recv = self.self
+      name = self._callee
+      return [] unless name && /\A[A-Za-z_]\w*[?!=]?\z/ =~ name.to_s
+
+      m = begin
+        recv.method(name.to_sym)
+      rescue NameError, TypeError
+        return []
+      end
+
+      m.parameters.filter_map do |kind, pname|
+        next if pname.nil? || kind == :block # &blk isn't a positional value
+        next unless lvars.key?(pname)
+        { name: pname, value: DEBUGGER__.safe_inspect(lvars[pname], short: true) }
+      end
+    rescue StandardError
+      []
     end
 
     private def get_singleton_class obj

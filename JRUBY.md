@@ -70,6 +70,8 @@ debugger on CRuby cannot match, *without* `--debug`. These work through the
   the data CRuby gets from `rb_debug_inspector`, obtained here with no deadlock.
 * **Single-stepping** (`s`/`n`/`finish`) at Ruby-line granularity, routed to the
   agent.
+* **Backtrace parameter values** (`Klass#meth(arg=val)`) are shown, derived from
+  the receiver's method signature paired with the JVMTI-captured locals.
 
 The pieces:
 
@@ -197,6 +199,15 @@ it. Keep them in mind before relying on the tier in a given scenario.
   don't).
 * **No stop-the-world.** Other threads keep running while one thread is stopped
   (see the M6.4 investigation below).
+* **`binding.break` is not agent-native.** It still relies on the oneshot +
+  TracePoint path, which needs `--debug`. Making it work on the pure JVMTI tier
+  ran into two coupled problems: `Kernel#debugger`'s `caller_locations`-based
+  call-site resolution lands inside the debugger when methods are force-compiled,
+  and a breakpoint added to the *currently executing* (already JIT-compiled)
+  method has no JVM local-variable table for its own frame. A clean fix touches
+  shared CRuby code (`session.rb`'s `debugger`) and proved too entangled to land
+  safely; use a regular `b file:line` on the JVMTI tier, or the `--debug`
+  TracePoint tier, for `binding.break`-style stops.
 * **Backtrace parameter values** (`Klass#meth(arg=val)`) are not shown — the
   agent reports all locals of a frame but not which are parameters.
 
