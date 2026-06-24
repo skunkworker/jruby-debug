@@ -59,14 +59,17 @@ The first two limitations are lifted on the **JVMTI tier** below.
 ## JVMTI tier (optional, JVM-aware)
 
 When the native JVMTI agent is loaded, JRuby gains capabilities the C-extension
-debugger on CRuby cannot match, *without* `--debug`:
+debugger on CRuby cannot match, *without* `--debug`. These work through the
+**normal console** (`b file:line`, `bt`, `frame N`, `p`, `s`/`n`/`finish`, `c`):
 
 * **Targeted breakpoints** at a Ruby `file:line` set directly in JVM bytecode
-  (no process-global `:line` TracePoint, no per-line scan).
-* **Full-stack locals.** Every frame's locals are read straight from the JVM's
-  local-variable slots, so locals are inspectable in **outer** frames too -- the
-  data CRuby gets from `rb_debug_inspector`, obtained here with no deadlock.
-* **Single-stepping** (`step` into/over/out) at Ruby-line granularity.
+  (no process-global `:line` TracePoint, no per-line scan). `b file:line` in a
+  session registers with the agent; the stop enters the real console.
+* **Outer-frame locals.** Every frame's locals are read straight from the JVM's
+  local-variable slots, so `frame N; p <local>` works for **outer** frames too --
+  the data CRuby gets from `rb_debug_inspector`, obtained here with no deadlock.
+* **Single-stepping** (`s`/`n`/`finish`) at Ruby-line granularity, routed to the
+  agent.
 
 The pieces:
 
@@ -81,7 +84,12 @@ The pieces:
   callbacks (`onStackBegin`/`onFrame`/`onLocal`/`onStackEnd`).
 * `lib/debug/jruby/jvmti.rb` -- `DEBUGGER__::JVMTI`, the Ruby tier: breakpoint
   registry, step control, and a stop handler that assembles `Stop`/`Frame`
-  objects. `DEBUGGER__::JRUBY_JVMTI_TIER` is true when the agent is live.
+  objects (and `FrameInfo`s for the console). `DEBUGGER__::JRUBY_JVMTI_TIER` is
+  true when the agent is live.
+* Console wiring: `breakpoint.rb` `setup_jvmti_breakpoint` registers `b file:line`
+  with the agent; `session.rb` sets `JVMTI.on_stop` to `ThreadClient#on_jvmti_stop`,
+  which calls `suspend(jvmti_frames:)` so the existing console renders the stop
+  and routes `s`/`n`/`finish`/`c` back to the agent.
 
 Build and run:
 
@@ -96,10 +104,14 @@ adds `--debug` automatically. **`-Xjit.threshold=0`** force-compiles Ruby method
 so they carry JVM line/local tables.
 
 JVMTI-tier limitations: lines in **interpreted** code (small/required-file
-methods JRuby hasn't compiled) have no JVM location and fall back to the
-TracePoint tier; locals reflect the JVM local-variable table's live ranges (a
-variable may not appear before its first assignment's range); writing to a local
-via `eval` does not propagate to the real frame (reads work).
+methods JRuby never compiles to JVM bytecode) have no JVM location, so a
+breakpoint there cannot bind/fire on this tier -- `DEBUGGER__::JVMTI.bound?(id)`
+reports it and the debugger warns rather than failing silently (use the `--debug`
+TracePoint tier for those). Locals reflect the JVM local-variable table's live
+ranges (a variable may not appear before its first assignment's range); writing
+to a local via `eval` does not propagate to the real frame (reads work).
+Stop-the-world for other threads and per-platform agent packaging are not yet
+done (M6.4–M6.5).
 
 ## Architecture
 
@@ -143,10 +155,12 @@ end-to-end console smoke tests (`binding.break`, stepping, eval, backtrace).
 
 `test/jruby/jvmti_test.rb` covers the JVMTI tier: the control channel
 (dynamic/pending breakpoints, locals, outer-frame locals, step into/over,
-multiple/removed breakpoints, `Frame#binding` eval) and negative cases
-(agent-absent graceful degradation, unknown breakpoint id, dead-line breakpoint,
-contained handler exception, line validation). It self-builds the agent and omits
-when JRuby/JDK headers/compiler are unavailable.
+multiple/removed breakpoints, `Frame#binding` eval), **console integration**
+(`b file:line` -> stop -> `bt`/`p`/`frame N; p <outer_local>`/`s`/`c`), and
+negative cases (agent-absent graceful degradation, unknown breakpoint id,
+dead-line breakpoint, interpreted-line reported unbound, contained handler
+exception, line validation). It self-builds the agent and omits when JRuby/JDK
+headers/compiler are unavailable.
 
 Both files are omitted on non-JRuby engines.
 

@@ -173,6 +173,14 @@ module DEBUGGER__
     def activate ui = nil, on_fork: false
       @ui = ui if ui
 
+      # JRuby JVMTI tier: route native-agent stops into the console on the
+      # stopped user thread (reuses ThreadClient#suspend via on_jvmti_stop).
+      if defined?(DEBUGGER__::JRUBY_JVMTI_TIER) && DEBUGGER__::JRUBY_JVMTI_TIER
+        DEBUGGER__::JVMTI.on_stop do |stop|
+          get_thread_client.on_jvmti_stop(stop)
+        end
+      end
+
       @tp_thread_begin&.disable
       @tp_thread_end&.disable
       @tp_thread_begin = nil

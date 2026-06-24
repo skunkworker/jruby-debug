@@ -70,6 +70,13 @@ module DEBUGGER__
         agent.removeBreakpoint(Integer(id))
       end
 
+      # Whether breakpoint `id` is bound to JVM bytecode (vs. pending because its
+      # class isn't loaded yet, or unbindable because the code is interpreted).
+      def bound?(id)
+        return false unless available? && id
+        agent.breakpointBound(Integer(id))
+      end
+
       def clear_breakpoints
         agent.clearAll if available?
       end
@@ -122,6 +129,30 @@ module DEBUGGER__
         # A stop handler must never throw back into the JVMTI callback.
         $stderr.puts "DEBUGGER__::JVMTI stop handler error: #{e.class}: #{e.message}"
         continue
+      end
+
+      # Build DEBUGGER__::FrameInfo objects from a Stop so the existing console
+      # (bt / frame / list / p / info locals) renders the JVMTI stop -- including
+      # OUTER-frame locals. iseq is nil (JRuby), so FrameInfo derives name/type
+      # from the location label and locals from _local_variables / binding.
+      def frame_infos(stop)
+        n = stop.frames.size
+        stop.frames.each_with_index.map do |fr, i|
+          loc = Location.new(fr.path, fr.line, fr.name)
+          lvars = fr.locals.reject { |k, _| k == 'self' }.transform_keys(&:to_sym)
+          FrameInfo.new(loc,            # location
+                        fr.locals['self'], # self (receiver, if captured)
+                        fr.binding,     # binding (synthetic; read-eval)
+                        nil,            # iseq (none on JRuby)
+                        nil,            # class
+                        n - i,          # frame_depth (deeper => larger)
+                        nil, nil,       # has_return_value, return_value
+                        nil, nil,       # has_raised_exception, raised_exception
+                        nil,            # show_line
+                        lvars,          # _local_variables (from JVMTI slots)
+                        fr.name,        # _callee
+                        nil)            # dupped_binding
+        end
       end
 
       # Turn raw JVMTI frames into clean Ruby frames: drop the debugger's own
@@ -187,6 +218,15 @@ module DEBUGGER__
       def location
         "#{path}:#{line}"
       end
+    end
+
+    # Duck-types the slice of Thread::Backtrace::Location that FrameInfo reads
+    # (path/absolute_path/lineno/label/base_label) so JVMTI frames render in the
+    # existing console without a real backtrace location.
+    Location = Struct.new(:path, :lineno, :label) do
+      def absolute_path; path; end
+      def base_label; label; end
+      def to_s; "#{path}:#{lineno}:in '#{label}'"; end
     end
   end
 end

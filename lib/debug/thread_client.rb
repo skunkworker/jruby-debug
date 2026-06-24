@@ -263,11 +263,20 @@ module DEBUGGER__
       suspend :pause
     end
 
-    def suspend event, tp = nil, bp: nil, sig: nil, postmortem_frames: nil, replay_frames: nil, postmortem_exc: nil
+    # JRuby JVMTI tier: enter the console for a native-agent stop. The handler
+    # runs on the stopped user thread (like a TracePoint handler), so it reuses
+    # suspend directly; the frames (with per-frame, incl. OUTER, locals) come
+    # from the agent instead of capture_frames.
+    def on_jvmti_stop stop
+      suspend :line, jvmti_frames: DEBUGGER__::JVMTI.frame_infos(stop)
+    end
+
+    def suspend event, tp = nil, bp: nil, sig: nil, postmortem_frames: nil, replay_frames: nil, postmortem_exc: nil, jvmti_frames: nil
       return if management?
       debug_suspend(event)
 
       @current_frame_index = 0
+      @jvmti_stop = !jvmti_frames.nil?
 
       case
       when postmortem_frames
@@ -275,6 +284,9 @@ module DEBUGGER__
         @postmortem = true
       when replay_frames
         @target_frames = replay_frames
+      when jvmti_frames
+        # Frames already carry bindings + locals from the JVMTI agent.
+        @target_frames = jvmti_frames
       else
         @target_frames = DEBUGGER__.capture_frames(__dir__)
       end
@@ -922,11 +934,26 @@ module DEBUGGER__
 
         case cmd
         when :continue
+          DEBUGGER__::JVMTI.continue if @jvmti_stop
           break
 
         when :step
           step_type = args[0]
           iter = args[1]
+
+          # JRuby JVMTI tier: route stepping to the native agent (which steps at
+          # Ruby-line granularity) instead of a TracePoint, then return from
+          # suspend so the agent resumes the thread and stops at the next line.
+          if @jvmti_stop
+            mode = { in: :in, next: :over, finish: :out }[step_type]
+            if mode
+              DEBUGGER__::JVMTI.step(mode)
+              break
+            else
+              puts "#{step_type} is not supported on the JRuby JVMTI tier yet."
+              next
+            end
+          end
 
           case step_type
           when :in

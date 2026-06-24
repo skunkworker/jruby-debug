@@ -168,10 +168,17 @@ module DEBUGGER__
       @pending = !@iseq if HAVE_ISEQ
     end
 
+    def jvmti_tier?
+      defined?(DEBUGGER__::JRUBY_JVMTI_TIER) && DEBUGGER__::JRUBY_JVMTI_TIER
+    end
+
     def setup
       return unless @type
 
       unless HAVE_ISEQ
+        # JRuby JVMTI tier: register a targeted bytecode breakpoint with the
+        # native agent. Otherwise fall back to the process-global :line TP.
+        return setup_jvmti_breakpoint if jvmti_tier?
         return setup_global_line_tp
       end
 
@@ -211,6 +218,37 @@ module DEBUGGER__
     # `end`/blank line that `binding.break` targets). A oneshot fires on the
     # first event at/after the target within this many lines.
     NEAREST_LINE_WINDOW = 50
+
+    # JRuby JVMTI tier: register the breakpoint with the native agent. The agent
+    # fires on the user thread at the exact bytecode for @path:@line and drives
+    # the stop through DEBUGGER__::JVMTI.on_stop -> ThreadClient#on_jvmti_stop.
+    # No process-global :line TracePoint, no `--debug`.
+    def setup_jvmti_breakpoint
+      @jvmti_bp_id = DEBUGGER__::JVMTI.add_breakpoint(@path, @line)
+
+      # If the target file is already loaded but the breakpoint didn't bind, the
+      # line is in interpreted code JRuby never compiled to JVM bytecode, so it
+      # cannot fire on this tier. Surface it rather than fail silently. (A file
+      # not yet loaded is legitimately pending and binds on ClassPrepare.)
+      if @jvmti_bp_id && !DEBUGGER__::JVMTI.bound?(@jvmti_bp_id) && file_loaded?(@path)
+        DEBUGGER__.warn "#{self} could not bind on the JVMTI tier (interpreted code); " \
+                        "it will not stop. Run with `jruby --debug` (no agent) to use the TracePoint tier."
+      end
+    end
+
+    def file_loaded?(path)
+      return true if $0 && (File.expand_path($0) == path rescue false)
+      $LOADED_FEATURES.include?(path)
+    end
+
+    # Remove the agent breakpoint (if any) on delete, then the base disable.
+    def disable
+      if @jvmti_bp_id
+        DEBUGGER__::JVMTI.remove_breakpoint(@jvmti_bp_id)
+        @jvmti_bp_id = nil
+      end
+      super
+    end
 
     def setup_global_line_tp
       @tp = TracePoint.new(:line) do |tp|

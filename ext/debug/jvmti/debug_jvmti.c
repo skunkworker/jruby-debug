@@ -339,6 +339,12 @@ static jint JNICALL n_addBreakpoint(JNIEnv *jni, jclass cls, jstring jfile, jint
     return bp->id;
 }
 
+static jboolean JNICALL n_breakpointBound(JNIEnv *jni, jclass cls, jint id) {
+    for (int i = 0; i < MAX_BP; i++)
+        if (g_bps[i].id == (int)id) return g_bps[i].bound ? JNI_TRUE : JNI_FALSE;
+    return JNI_FALSE;
+}
+
 static jboolean JNICALL n_removeBreakpoint(JNIEnv *jni, jclass cls, jint id) {
     if (!g_jvmti) return JNI_FALSE;
     for (int i = 0; i < MAX_BP; i++) {
@@ -401,12 +407,13 @@ static void try_register_natives(jvmtiEnv *jvmti, JNIEnv *jni, jclass klass) {
             {(char*)"nAvailable",           (char*)"()Z",                   (void*)n_available},
             {(char*)"nAddBreakpoint",       (char*)"(Ljava/lang/String;I)I",(void*)n_addBreakpoint},
             {(char*)"nRemoveBreakpoint",    (char*)"(I)Z",                  (void*)n_removeBreakpoint},
+            {(char*)"nBreakpointBound",     (char*)"(I)Z",                  (void*)n_breakpointBound},
             {(char*)"nClearAllBreakpoints", (char*)"()V",                   (void*)n_clearAllBreakpoints},
             {(char*)"nSetSkipPrefix",       (char*)"(Ljava/lang/String;)V", (void*)n_setSkipPrefix},
             {(char*)"nEnableStep",          (char*)"(I)V",                  (void*)n_enableStep},
             {(char*)"nDisableStep",         (char*)"()V",                   (void*)n_disableStep},
         };
-        if (jni->RegisterNatives(klass, methods, 7) == 0) g_natives_registered = 1;
+        if (jni->RegisterNatives(klass, methods, 8) == 0) g_natives_registered = 1;
         clear_ex(jni);
     }
     jvmti->Deallocate((unsigned char *)sig);

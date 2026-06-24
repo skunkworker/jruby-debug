@@ -78,6 +78,30 @@ module DEBUGGER__
       RUBY
     end
 
+    # Run `app` (which starts a real debug session) under the agent, feeding the
+    # debugger `commands` on stdin. Returns combined, ANSI-stripped output.
+    def run_console(app, commands, timeout: 60)
+      lib = agent_lib
+      raise 'agent not built' unless lib
+      Dir.mktmpdir('jvmti_con') do |dir|
+        appf = File.join(dir, 'app.rb')
+        File.write(appf, app)
+        cmd = [RbConfig.ruby, "-J-agentpath:#{lib}", '-Xjit.threshold=0', '-I', LIB, appf]
+        env = { 'RUBY_DEBUG_NO_COLOR' => 'true', 'NO_COLOR' => '1', 'JVMTI_DEBUG' => nil }
+        out = +''
+        IO.popen([env, *cmd, { err: [:child, :out] }], 'r+') do |io|
+          commands.each { |c| io.puts(c) }
+          io.close_write
+          begin
+            Timeout.timeout(timeout) { out << io.read }
+          rescue Timeout::Error
+            Process.kill('KILL', io.pid) rescue nil
+          end
+        end
+        out.gsub(/\e\[[0-9;?]*[a-zA-Z]/, '') # strip ANSI
+      end
+    end
+
     # Run `app` as the main script with `preload_body` injected via -r, under the
     # agent. Returns combined stdout+stderr.
     def run_jvmti(app, preload_body, with_agent: true, timeout: 60)
@@ -272,6 +296,65 @@ module DEBUGGER__
     end
   end
 
+  # ---- Console integration (M6): b file:line -> real console -----------------
+  class JVMTIConsoleIntegrationTest < Test::Unit::TestCase
+    include JVMTITestSupport
+
+    def setup
+      omit 'JRuby-only' unless JVMTITestSupport.jruby?
+      omit 'native agent could not be built' unless JVMTITestSupport.agent_lib
+    end
+
+    # A nested app that stops in `inner` via a JVMTI breakpoint set through the
+    # normal session API (LineBreakpoint -> agent).
+    APP = <<~APP
+      require 'debug/session'
+      DEBUGGER__.start no_sigint_hook: true, nonstop: true
+      def inner(m)
+        product = m * 10
+        product + 1
+      end
+      def outer(n)
+        label = "tag"
+        inner(n + 1)
+      end
+      DEBUGGER__::SESSION.add_line_breakpoint(__FILE__, 4)
+      puts "RESULT=\#{outer(5)}"
+    APP
+
+    # `b file:line` (via the session API) fires through the agent and enters the
+    # real console; `bt` lists the user frames, `p` reads the current frame.
+    def test_console_breakpoint_backtrace_and_locals
+      out = run_console(APP, %w[bt p\ m c])
+      assert_match(/#0\s+.*inner at .*:4/, out, out)
+      assert_match(/#1\s+.*outer at .*:9/, out, out)
+      assert_match(/=>\s*6\b/, out, "p m should be 6\n#{out}")
+      assert_match(/RESULT=61/, out, out)
+    end
+
+    # The headline capability: from an inner-frame stop, switch to the OUTER
+    # frame and read its local -- impossible on the TracePoint tier.
+    def test_console_outer_frame_local
+      out = run_console(APP, ['frame 1', 'p n', 'c'])
+      assert_match(/=>\s*5\b/, out, "outer frame local n should be 5\n#{out}")
+      assert_match(/RESULT=61/, out, out)
+    end
+
+    # Stepping through the console advances the stop and exposes the new local.
+    def test_console_step
+      out = run_console(APP, ['s', 'p product', 'c'])
+      assert_match(/:5/, out, "step should advance to line 5\n#{out}")
+      assert_match(/=>\s*60\b/, out, "after step, product should be 60\n#{out}")
+      assert_match(/RESULT=61/, out, out)
+    end
+
+    # `c` with no breakpoint hit runs the program to completion.
+    def test_console_continue_completes
+      out = run_console(APP, %w[c])
+      assert_match(/RESULT=61/, out, out)
+    end
+  end
+
   # ---- Negative tests --------------------------------------------------------
   class JVMTINegativeTest < Test::Unit::TestCase
     include JVMTITestSupport
@@ -337,6 +420,37 @@ module DEBUGGER__
       RUBY
       assert_match(/stop handler error.*boom in handler/, out, out)
       assert_match(/\b11\b/, out, "program must still complete after handler error\n#{out}")
+    end
+
+    # A breakpoint in interpreted code (a required-file method JRuby never
+    # compiles) is reported unbound -- documenting the JVMTI-tier boundary and
+    # ensuring the gem can warn instead of failing silently.
+    def test_interpreted_line_reported_unbound
+      Dir.mktmpdir('jvmti_interp') do |dir|
+        lib = File.join(dir, 'interplib.rb')
+        File.write(lib, <<~LIB)
+          module InterpLib
+            def self.twice(v)
+              r = v * 2
+              r
+            end
+          end
+        LIB
+        app = <<~APP
+          require #{lib.inspect}
+          puts InterpLib.twice(21)
+        APP
+        out = run_jvmti(app, <<~RUBY)
+          J.on_stop { |s| emit('stop', s.line); J.continue }
+          id = J.add_breakpoint(#{lib.inspect}, 3)
+          # The interpreted method may never load a class; give it a beat, then check.
+          InterpLib rescue nil
+          emit('bound', J.bound?(id))
+        RUBY
+        assert_match(/OUT:bound:false/, out, "interpreted-line bp should be unbound\n#{out}")
+        refute_match(/OUT:stop:/, out, "interpreted-line bp must not fire\n#{out}")
+        assert_match(/\b42\b/, out, out)
+      end
     end
 
     # add_breakpoint with a bogus line type is rejected without raising.

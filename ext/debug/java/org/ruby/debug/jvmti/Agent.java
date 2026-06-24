@@ -27,6 +27,7 @@ public final class Agent {
     private static native boolean nAvailable();
     private static native int     nAddBreakpoint(String file, int line);
     private static native boolean nRemoveBreakpoint(int id);
+    private static native boolean nBreakpointBound(int id);
     private static native void    nClearAllBreakpoints();
     private static native void    nSetSkipPrefix(String prefix);
     private static native void    nEnableStep(int mode);
@@ -65,6 +66,20 @@ public final class Agent {
         if (!isAvailable()) return false;
         try {
             return nRemoveBreakpoint(id);
+        } catch (UnsatisfiedLinkError e) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether breakpoint `id` is bound to JVM bytecode (vs. pending). A
+     * breakpoint in interpreted code -- which JRuby never compiles to a JVM
+     * method with a line table -- stays unbound and cannot fire on this tier.
+     */
+    public static boolean breakpointBound(int id) {
+        if (!isAvailable()) return false;
+        try {
+            return nBreakpointBound(id);
         } catch (UnsatisfiedLinkError e) {
             return false;
         }
