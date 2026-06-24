@@ -26,7 +26,16 @@ Gem::Specification.new do |spec|
   spec.bindir        = "exe"
   spec.executables   = spec.files.grep(%r{\Aexe/}) { |f| File.basename(f) }
   spec.require_paths = ["lib"]
-  spec.extensions    = ['ext/debug/extconf.rb']
+
+  # On JRuby there is no C extension; ship the prebuilt Java extension (jar)
+  # instead and build it with the `java`-platform gem. Set BUILD_JAVA_GEM to
+  # produce the java-platform gem from any engine.
+  if RUBY_PLATFORM == 'java' || ENV['BUILD_JAVA_GEM']
+    spec.platform   = 'java'
+    spec.files     += ['lib/debug/debug.jar']
+  else
+    spec.extensions = ['ext/debug/extconf.rb']
+  end
 
   spec.add_dependency "irb", "~> 1.10" # for irb:debug integration
   spec.add_dependency "reline", ">= 0.3.8"

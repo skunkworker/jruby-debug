@@ -3,6 +3,13 @@
 require_relative 'color'
 
 module DEBUGGER__
+  # CRuby resolves line breakpoints to a specific InstructionSequence and uses a
+  # TracePoint targeted at that iseq (cheap: no penalty on unrelated code). On
+  # engines without RubyVM::InstructionSequence (e.g. JRuby) we cannot do that,
+  # so LineBreakpoint falls back to a process-global :line TracePoint that
+  # matches on (path, line). See LineBreakpoint#try_activate / #setup.
+  HAVE_ISEQ = defined?(RubyVM::InstructionSequence)
+
   class Breakpoint
     include SkipPathHelper
 
@@ -156,11 +163,17 @@ module DEBUGGER__
       super(cond, command, path)
 
       try_activate unless skip_activate
-      @pending = !@iseq
+      # On JRuby the breakpoint activates without an iseq, so don't treat a nil
+      # @iseq as "pending" there.
+      @pending = !@iseq if HAVE_ISEQ
     end
 
     def setup
       return unless @type
+
+      unless HAVE_ISEQ
+        return setup_global_line_tp
+      end
 
       @tp = TracePoint.new(@type) do |tp|
         if @cond
@@ -172,6 +185,11 @@ module DEBUGGER__
     end
 
     def enable
+      unless HAVE_ISEQ
+        @tp&.enable
+        return
+      end
+
       return unless @iseq
 
       if @type == :line
@@ -183,6 +201,65 @@ module DEBUGGER__
     rescue ArgumentError
       puts @iseq.disasm # for debug
       raise
+    end
+
+    # JRuby fallback: a process-global :line TracePoint that fires on every line
+    # and matches (path, line). @path is already a realpath (see resolve_path);
+    # tp.path may differ by symlinks, so compare realpaths with a small cache.
+    # Window used to emulate CRuby's "nearest executable line" resolution for
+    # oneshot breakpoints whose target line is not itself executable (e.g. the
+    # `end`/blank line that `binding.break` targets). A oneshot fires on the
+    # first event at/after the target within this many lines.
+    NEAREST_LINE_WINDOW = 50
+
+    def setup_global_line_tp
+      @tp = TracePoint.new(:line) do |tp|
+        # While stopped the debugger runs lots of its own Ruby (console/reline);
+        # a process-global :line TracePoint would fire on every such line, so
+        # ignore events while already in a subsession.
+        next if SESSION.in_subsession?
+
+        if global_line_hit?(tp.lineno) && global_line_path_match?(tp.path)
+          if @cond
+            next unless safe_eval tp.binding, @cond
+          end
+
+          if @oneshot
+            # binding.break stashes the user's binding in Kernel#debugger (the
+            # oneshot fires inside the debugger itself), and ThreadClient#suspend
+            # uses it. Just delete and stop.
+            delete
+            suspend
+          else
+            # Disable this global :line TracePoint for the duration of the stop:
+            # otherwise it keeps firing on the debugger's own threads
+            # (console/reline) during suspend and hangs JRuby's trace machinery.
+            # Re-arm on continue unless the breakpoint was removed.
+            @tp.disable
+            begin
+              suspend
+            ensure
+              @tp.enable unless deleted?
+            end
+          end
+        end
+      end
+    end
+
+    def global_line_hit? lineno
+      return true if lineno == @line
+      # Oneshot breakpoints (binding.break, tbreak) approximate nearest-line
+      # resolution since their target may land on a non-executable line.
+      @oneshot && lineno > @line && lineno <= @line + NEAREST_LINE_WINDOW
+    end
+
+    def global_line_path_match? tp_path
+      return false unless tp_path
+      (@global_line_path_cache ||= {}).fetch(tp_path) do
+        real = (File.realpath(tp_path) rescue tp_path)
+        @global_line_path_cache[tp_path] =
+          DEBUGGER__.compare_path(real, @path) || DEBUGGER__.compare_path(tp_path, @path)
+      end
     end
 
     def activate iseq, event, line
@@ -200,6 +277,16 @@ module DEBUGGER__
         DEBUGGER__.info "#{self} is activated."
       end
 
+      @pending = false
+    end
+
+    # JRuby activation: no iseq, just a global :line TracePoint on (@path, @line).
+    def activate_without_iseq
+      @type = :line
+      @key = [@path, @line].freeze
+      SESSION.rehash_bps
+      setup
+      enable
       @pending = false
     end
 
@@ -248,6 +335,12 @@ module DEBUGGER__
     end
 
     def try_activate root_iseq = nil
+      # JRuby has no iseq to resolve against; activate immediately as a global
+      # :line breakpoint matching (@path, @line).
+      unless HAVE_ISEQ
+        return activate_without_iseq
+      end
+
       nearest = nil # NearestISeq
       iterate_iseq root_iseq do |iseq|
         iseq.traceable_lines_norec(line_events = {})

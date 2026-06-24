@@ -22,6 +22,21 @@ module DEBUGGER__
       end
     end
 
+    # Path-based source access, used when there is no iseq to key on (e.g. on
+    # JRuby, where frames carry no InstructionSequence). Reads the file directly.
+    def get_by_path path
+      return unless path && File.exist?(path)
+      File.readlines(path, chomp: true)
+    end
+
+    def get_colored_by_path path
+      return unless path
+      (@path_colored_cache ||= {}).fetch(path) do
+        src = get_by_path(path)
+        @path_colored_cache[path] = src && colorize_code(src.join("\n")).lines
+      end
+    end
+
     if defined?(RubyVM.keep_script_lines)
       # Ruby 3.1 and later
       RubyVM.keep_script_lines = true

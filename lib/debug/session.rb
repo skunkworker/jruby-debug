@@ -135,11 +135,16 @@ module DEBUGGER__
 
       @has_keep_script_lines = defined?(RubyVM.keep_script_lines)
 
-      @tp_load_script = TracePoint.new(:script_compiled){|tp|
-        eval_script = tp.eval_script unless @has_keep_script_lines
-        ThreadClient.current.on_load tp.instruction_sequence, eval_script
-      }
-      @tp_load_script.enable
+      # The :script_compiled event (and tp.instruction_sequence / tp.eval_script)
+      # is CRuby-only. On engines without it (e.g. JRuby) we skip script tracking
+      # and fall back to reading source files by path in SourceRepository.
+      if DEBUGGER__.support_tracepoint_event?(:script_compiled)
+        @tp_load_script = TracePoint.new(:script_compiled){|tp|
+          eval_script = tp.eval_script unless @has_keep_script_lines
+          ThreadClient.current.on_load tp.instruction_sequence, eval_script
+        }
+        @tp_load_script.enable
+      end
 
       @thread_stopper = thread_stopper
       self.postmortem = CONFIG[:postmortem]
@@ -220,7 +225,7 @@ module DEBUGGER__
     def deactivate
       get_thread_client.deactivate
       @thread_stopper.disable
-      @tp_load_script.disable
+      @tp_load_script&.disable
       @tp_thread_begin.disable
       @tp_thread_end.disable
       @bps.each_value{|bp| bp.disable}
@@ -393,6 +398,15 @@ module DEBUGGER__
         @sr.get_colored(iseq)
       else
         @sr.get(iseq)
+      end
+    end
+
+    # Source by path, for frames without an iseq (e.g. on JRuby).
+    def source_by_path path
+      if !CONFIG[:no_color]
+        @sr.get_colored_by_path(path)
+      else
+        @sr.get_by_path(path)
       end
     end
 
@@ -2455,6 +2469,24 @@ module DEBUGGER__
     end
   end
 
+  # Whether this Ruby engine's TracePoint supports the given event. CRuby
+  # supports all of them; engines like JRuby support a subset (e.g. no
+  # :script_compiled). Result is memoized per event.
+  def self.support_tracepoint_event?(event)
+    @tracepoint_event_support ||= {}
+    if @tracepoint_event_support.key?(event)
+      @tracepoint_event_support[event]
+    else
+      @tracepoint_event_support[event] =
+        begin
+          TracePoint.new(event){}
+          true
+        rescue ArgumentError
+          false
+        end
+    end
+  end
+
   module ForkInterceptor
     if Process.respond_to? :_fork
       def _fork
@@ -2641,6 +2673,14 @@ end
 module Kernel
   def debugger pre: nil, do: nil, up_level: 0
     return if !defined?(::DEBUGGER__::SESSION) || !::DEBUGGER__::SESSION.active?
+
+    # `binding.break` / `binding.b` invoke this with `self` set to the caller's
+    # Binding. On engines without native per-frame bindings (JRuby) the oneshot
+    # breakpoint fires inside this method, so capture the caller's binding here
+    # and hand it to the stop so locals/eval work at the user's frame.
+    if ::Binding === self
+      ::Thread.current[:__dbg_requested_binding] = self
+    end
 
     if pre || (do_expr = binding.local_variable_get(:do))
       cmds = ['#debugger', pre, do_expr]

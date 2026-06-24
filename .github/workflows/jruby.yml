@@ -1,0 +1,45 @@
+name: JRuby
+
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # The JVMTI tier pins to JRuby internals, but the shipped TracePoint
+        # tier (test_jruby) is exercised across supported JRuby lines.
+        ruby-version:
+          - jruby-9.4
+          - jruby-10.0
+          - jruby-10.1
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Set up JRuby
+      uses: ruby/setup-ruby@v1
+      with:
+        ruby-version: ${{ matrix.ruby-version }}
+        bundler-cache: true
+    - name: Build the Java extension (debug.jar)
+      run: bundle exec rake compile
+    - name: Run JRuby backend tests
+      run: bundle exec rake test_jruby
+    - name: Compile-check the JVMTI agent (informational)
+      continue-on-error: true
+      run: |
+        JH="${JAVA_HOME:-$(jruby -e 'print Java::JavaLang::System.getProperty("java.home")')}"
+        EXT=so
+        cc -x c++ -std=c++11 -shared -fPIC \
+          -I"$JH/include" -I"$JH/include/linux" \
+          -o /tmp/libdebug_jvmti.$EXT ext/debug/jvmti/debug_jvmti.c
+        echo "JVMTI agent compiled for ${{ matrix.ruby-version }}"

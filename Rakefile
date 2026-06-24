@@ -1,14 +1,42 @@
 require "bundler/gem_tasks"
 require "rake/testtask"
 
-begin
-  require "rake/extensiontask"
-  task :build => :compile
+if RUBY_ENGINE == "jruby"
+  # JRuby cannot build the C extension. Compile the Java extension
+  # (ext/debug/java) into lib/debug/debug.jar instead.
+  require "shellwords"
 
-  Rake::ExtensionTask.new("debug") do |ext|
-    ext.lib_dir = "lib/debug"
+  JAVA_SOURCES = FileList["ext/debug/java/**/*.java"]
+  JRUBY_JAR = File.join(RbConfig::CONFIG["prefix"], "lib", "jruby.jar")
+  DEBUG_JAR = "lib/debug/debug.jar"
+
+  desc "Compile the JRuby (Java) extension into #{DEBUG_JAR}"
+  task :compile do
+    classes = "tmp/java_classes"
+    rm_rf classes
+    mkdir_p classes
+    sh "javac", "-cp", JRUBY_JAR, "-d", classes, *JAVA_SOURCES
+    sh "jar", "cf", DEBUG_JAR, "-C", classes, "."
+    puts "#{DEBUG_JAR} built."
   end
-rescue LoadError
+
+  desc "Remove the built Java extension"
+  task :clobber do
+    rm_f DEBUG_JAR
+    rm_rf "tmp/java_classes"
+  end
+
+  task :build => :compile
+else
+  begin
+    require "rake/extensiontask"
+    task :build => :compile
+
+    Rake::ExtensionTask.new("debug") do |ext|
+      ext.lib_dir = "lib/debug"
+    end
+  rescue LoadError
+  end
 end
 
 task :default => [:clobber, :compile, 'README.md', :check_readme, :test_console]
@@ -48,6 +76,11 @@ end
 desc "Run all debugger protocols (CAP & DAP) related tests"
 Rake::TestTask.new(:test_protocol) do |t|
   t.test_files = FileList["test/protocol/*_test.rb"]
+end
+
+desc "Run JRuby backend tests (no-op / omitted on other engines)"
+Rake::TestTask.new(:test_jruby) do |t|
+  t.test_files = FileList["test/jruby/*_test.rb"]
 end
 
 task test: 'test_console' do

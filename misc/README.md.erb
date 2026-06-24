@@ -45,6 +45,81 @@ gem "debug", ">= 1.0.0"
 
 (The version constraint is important; `debug < 1.0.0` is an older, abandoned gem that is completely different from this product.)
 
+# JRuby support
+
+`debug.rb` targets CRuby and relies on a C extension and MRI-only internals. A
+**JRuby** port (developed and tested against **jruby-10.0.6.0**, which is Ruby 3.4
+compatible) makes the gem load and provides most of the debugger. See
+[`JRUBY.md`](JRUBY.md) for details and build instructions.
+
+JRuby emits line/step events only with the `--debug` flag, so run the debuggee
+with it:
+
+```console
+$ jruby --debug -Ipath/to/debug/lib -rdebug/session your_script.rb
+```
+
+## What works on JRuby
+
+| Capability | Status |
+| ---------- | ------ |
+| Loading the gem; `binding.break` / `debugger`; debug console (REPL) | ✅ |
+| Stepping: `step` / `next` / `finish` / `continue` | ✅ |
+| Line breakpoints `break file:line` (stop, source, navigation) | ✅ |
+| Backtrace `backtrace`, `frame`, `up` / `down`, source `list` | ✅ |
+| Local variable inspection / `eval` / `p` / `pp` at the **stopped** frame | ✅ |
+| Method / `catch` / `watch` breakpoints | ✅ |
+| Remote debugging (UDS/TCP), DAP (VSCode), CDP (Chrome DevTools) | ✅ |
+
+For example, `binding.break` stops and lets you inspect the current frame:
+
+```ruby
+# charge.rb
+require 'debug/session'
+DEBUGGER__::start no_sigint_hook: true, nonstop: true
+
+def charge(amount, rate)
+  total = amount * rate
+  binding.break   # stops here
+  total
+end
+
+charge(100, 3)
+```
+
+```console
+$ jruby --debug -Ipath/to/debug/lib charge.rb
+(rdbg) p amount    # => 100
+(rdbg) p rate      # => 3
+(rdbg) p total     # => 300
+(rdbg) step        # step through the code
+(rdbg) continue
+```
+
+## What doesn't work (limitations)
+
+* **`--debug` is required.** Without it JRuby does not emit line/step events, so
+  breakpoints and stepping won't fire.
+* **No per-frame bindings for arbitrary frames.** CRuby uses `rb_debug_inspector`
+  to build a `Binding` for *every* stack frame; JRuby has no equivalent. The
+  debugger attaches a real binding only to the **stopped (top) frame** (via
+  `binding.break` or while stepping). Outer frames are fully navigable (`backtrace`,
+  `frame`, source listing) but inspecting their locals is not supported, and local
+  inspection for a plain `break file:line` breakpoint is limited:
+
+  ```console
+  (rdbg) backtrace   # works: lists inner/outer/<main> frames
+  (rdbg) frame 1     # works: moves to the caller frame
+  (rdbg) p local_in_caller   # not available on JRuby (no outer-frame binding)
+  ```
+
+* **No `RubyVM::InstructionSequence`.** Line breakpoints use a global `:line`
+  TracePoint matching `(path, line)` (with a "nearest executable line" window)
+  instead of an iseq-targeted one. Method-argument values on the backtrace and
+  other iseq-based features are unavailable.
+* **Not supported:** object-allocation tracing (`info -d` / `keep_alloc_site`),
+  record & replay (`record` / step-back), and Ractor debugging.
+
 # HOW TO USE
 
 To use the debugger, you will do roughly the following steps:

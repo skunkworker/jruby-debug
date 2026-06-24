@@ -136,12 +136,18 @@ module DEBUGGER__
 
       # Post process
       if_updated old_conf, conf, :keep_alloc_site do |old, new|
+        # Object allocation tracing requires CRuby's objspace extension; it is
+        # unavailable on engines like JRuby, so this feature is simply disabled.
         if new
           require 'objspace'
-          ObjectSpace.trace_object_allocations_start
+          if ObjectSpace.respond_to?(:trace_object_allocations_start)
+            ObjectSpace.trace_object_allocations_start
+          else
+            DEBUGGER__.warn "Object allocation tracing (keep_alloc_site) is not supported on #{RUBY_ENGINE}." if defined?(DEBUGGER__.warn)
+          end
         end
 
-        if old && !new
+        if old && !new && ObjectSpace.respond_to?(:trace_object_allocations_stop)
           ObjectSpace.trace_object_allocations_stop
         end
       end

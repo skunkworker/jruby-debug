@@ -281,6 +281,24 @@ module DEBUGGER__
 
       cf = @target_frames.first
       if cf
+        # On engines without native per-frame bindings (e.g. JRuby), the stopped
+        # (top) frame has no binding from capture_frames. Recover one for the
+        # stop point so local-variable inspection and `eval` work there:
+        #   * `binding.break` stashes the caller's binding (Kernel#debugger);
+        #   * otherwise the triggering TracePoint exposes the stopped frame's
+        #     binding directly (normal breakpoints, stepping).
+        if cf.binding.nil?
+          if (req = Thread.current[:__dbg_requested_binding])
+            cf.binding = req
+          elsif tp.respond_to?(:binding)
+            begin
+              cf.binding = tp.binding
+            rescue StandardError
+            end
+          end
+        end
+        Thread.current[:__dbg_requested_binding] = nil
+
         case event
         when :return, :b_return, :c_return
           cf.has_return_value = true
@@ -1047,13 +1065,13 @@ module DEBUGGER__
           when :p
             result = frame_eval(eval_src)
             puts "=> " + color_pp(result, 2 ** 30)
-            if alloc_path = ObjectSpace.allocation_sourcefile(result)
+            if ObjectSpace.respond_to?(:allocation_sourcefile) && (alloc_path = ObjectSpace.allocation_sourcefile(result))
               puts "allocated at #{alloc_path}:#{ObjectSpace.allocation_sourceline(result)}"
             end
           when :pp
             result = frame_eval(eval_src)
             puts color_pp(result, SESSION.width)
-            if alloc_path = ObjectSpace.allocation_sourcefile(result)
+            if ObjectSpace.respond_to?(:allocation_sourcefile) && (alloc_path = ObjectSpace.allocation_sourcefile(result))
               puts "allocated at #{alloc_path}:#{ObjectSpace.allocation_sourceline(result)}"
             end
           when :call

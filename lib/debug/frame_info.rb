@@ -9,11 +9,20 @@ module DEBUGGER__
                           :dupped_binding,
                         )
 
-  # extend FrameInfo with debug.so
-  begin
-    require_relative 'debug.so'
-  rescue LoadError
-    require 'debug/debug.so'
+  # extend FrameInfo with a native backend.
+  #
+  # On CRuby this is the `debug.so` C extension. On JRuby (which cannot load
+  # MRI C extensions) we load a JRuby-specific backend that provides the same
+  # surface (DEBUGGER__.capture_frames / .frame_depth / SO_VERSION) using a
+  # Java extension when available, falling back to pure Ruby otherwise.
+  if RUBY_ENGINE == 'jruby'
+    require_relative 'jruby/native'
+  else
+    begin
+      require_relative 'debug.so'
+    rescue LoadError
+      require 'debug/debug.so'
+    end
   end
 
   class FrameInfo
@@ -51,6 +60,11 @@ module DEBUGGER__
 
     def name
       # p frame_type: frame_type, self: self
+
+      # Without an iseq (e.g. JRuby) we have no binding/self to derive a precise
+      # identifier, so use the backtrace location's label directly.
+      return location.label.to_s if iseq.nil? && location
+
       case frame_type
       when :block
         level, block_loc = block_identifier
@@ -65,11 +79,30 @@ module DEBUGGER__
     end
 
     def file_lines
-      SESSION.source(self.iseq)
+      if iseq
+        SESSION.source(self.iseq)
+      else
+        # JRuby / iseq-less frames: read source by path.
+        SESSION.source_by_path(realpath || path)
+      end
     end
 
     def frame_type
-      if self.local_variables && iseq
+      if iseq.nil? && location
+        # No iseq (e.g. JRuby): classify from the backtrace location label
+        # instead of collapsing every frame to :c.
+        label = location.label.to_s
+        if BLOCK_LABL_REGEXP =~ label
+          :block
+        elsif location.respond_to?(:base_label) && label != location.base_label.to_s
+          # qualified label like "Foo#bar" / "Foo.bar" => a method frame
+          :method
+        elsif label == 'block' || label.start_with?('block ')
+          :block
+        else
+          :method
+        end
+      elsif self.local_variables && iseq
         if iseq.type == :block
           :block
         elsif callee
@@ -150,6 +183,9 @@ module DEBUGGER__
     end
 
     def iseq_parameters_info
+      # No iseq (e.g. JRuby) means no parameter introspection on the frame.
+      return nil unless iseq
+
       case frame_type
       when :block, :method
         parameters_info
@@ -159,6 +195,9 @@ module DEBUGGER__
     end
 
     def parameters_info
+      # No iseq (e.g. JRuby): no parameter introspection available.
+      return [] unless iseq
+
       vars = iseq.parameters_symbols
       vars.map{|var|
         begin
