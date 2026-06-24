@@ -334,6 +334,18 @@ module DEBUGGER__
       assert_match(/RESULT=61/, out, out)
     end
 
+    # Core console commands (info locals, list, up/down navigation) work at a
+    # JVMTI stop -- parity with the CRuby console.
+    def test_console_info_list_and_navigation
+      out = run_console(APP, ['info', 'list', 'up', 'p n', 'down', 'p m', 'c'])
+      assert_match(/m = 6/, out, "info should list the current frame's locals\n#{out}")
+      assert_match(/def inner/, out, "list should show source\n#{out}")
+      assert_match(/#1\s+.*outer/, out, "up should move to the outer frame\n#{out}")
+      assert_match(/=>\s*5\b/, out, "outer frame n should be 5 after up\n#{out}")
+      assert_match(/=>\s*6\b/, out, "down should return to inner (m=6)\n#{out}")
+      assert_match(/RESULT=61/, out, out)
+    end
+
     # A method/loop app for conditional + oneshot breakpoints.
     LOOP_APP = <<~APP
       require 'debug/session'
