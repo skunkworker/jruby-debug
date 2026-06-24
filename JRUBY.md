@@ -54,6 +54,53 @@ end
 * **No object-allocation tracing** (`info -d` / `keep_alloc_site`), no record &
   replay, no Ractor support.
 
+The first two limitations are lifted on the **JVMTI tier** below.
+
+## JVMTI tier (optional, JVM-aware)
+
+When the native JVMTI agent is loaded, JRuby gains capabilities the C-extension
+debugger on CRuby cannot match, *without* `--debug`:
+
+* **Targeted breakpoints** at a Ruby `file:line` set directly in JVM bytecode
+  (no process-global `:line` TracePoint, no per-line scan).
+* **Full-stack locals.** Every frame's locals are read straight from the JVM's
+  local-variable slots, so locals are inspectable in **outer** frames too -- the
+  data CRuby gets from `rb_debug_inspector`, obtained here with no deadlock.
+* **Single-stepping** (`step` into/over/out) at Ruby-line granularity.
+
+The pieces:
+
+* `ext/debug/jvmti/debug_jvmti.c` -- the `-agentpath` agent. On a stop it runs on
+  the **user thread** (like a TracePoint handler) and streams the Ruby stack
+  (frames + per-frame locals) to Ruby; it exposes a Ruby->agent control channel
+  via `RegisterNatives`.
+* `ext/debug/java/org/ruby/debug/jvmti/Agent.java` -- the Ruby->agent control
+  surface (`addBreakpoint`/`removeBreakpoint`/`enableStep`/`disableStep`),
+  degrading to no-ops when the agent isn't loaded.
+* `ext/debug/java/org/ruby/debug/jvmti/AgentBridge.java` -- the agent->Ruby
+  callbacks (`onStackBegin`/`onFrame`/`onLocal`/`onStackEnd`).
+* `lib/debug/jruby/jvmti.rb` -- `DEBUGGER__::JVMTI`, the Ruby tier: breakpoint
+  registry, step control, and a stop handler that assembles `Stop`/`Frame`
+  objects. `DEBUGGER__::JRUBY_JVMTI_TIER` is true when the agent is live.
+
+Build and run:
+
+```console
+$ jruby -S rake compile_agent     # builds tmp/libdebug_jvmti.{dylib,so} (needs a JDK + C++)
+$ rdbg your_script.rb             # rdbg auto-injects -J-agentpath + -Xjit.threshold=0 on JRuby
+```
+
+`rdbg` auto-detects the agent (next to `lib/debug/`, in `tmp/`, or via
+`RUBY_DEBUG_JVMTI_AGENT`); if absent it falls back to the TracePoint tier and
+adds `--debug` automatically. **`-Xjit.threshold=0`** force-compiles Ruby methods
+so they carry JVM line/local tables.
+
+JVMTI-tier limitations: lines in **interpreted** code (small/required-file
+methods JRuby hasn't compiled) have no JVM location and fall back to the
+TracePoint tier; locals reflect the JVM local-variable table's live ranges (a
+variable may not appear before its first assignment's range); writing to a local
+via `eval` does not propagate to the real frame (reads work).
+
 ## Architecture
 
 * `lib/debug/frame_info.rb` selects the native backend by `RUBY_ENGINE`: the C
@@ -92,10 +139,19 @@ gem otherwise.
 
 `test/jruby/jruby_backend_test.rb` covers the backend surface, the engine
 capability flags, the negative cases (unsupported iseq/`:script_compiled`), and
-end-to-end console smoke tests (`binding.break`, stepping, eval, backtrace). The
-whole file is omitted on non-JRuby engines.
+end-to-end console smoke tests (`binding.break`, stepping, eval, backtrace).
+
+`test/jruby/jvmti_test.rb` covers the JVMTI tier: the control channel
+(dynamic/pending breakpoints, locals, outer-frame locals, step into/over,
+multiple/removed breakpoints, `Frame#binding` eval) and negative cases
+(agent-absent graceful degradation, unknown breakpoint id, dead-line breakpoint,
+contained handler exception, line validation). It self-builds the agent and omits
+when JRuby/JDK headers/compiler are unavailable.
+
+Both files are omitted on non-JRuby engines.
 
 ```console
-$ jruby -S rake compile
-$ jruby -S rake test_jruby
+$ jruby -S rake compile          # debug.jar
+$ jruby -S rake compile_agent    # native JVMTI agent (optional; needs a JDK)
+$ jruby -S rake test_jruby       # runs both test files
 ```

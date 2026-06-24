@@ -80,74 +80,25 @@ module DEBUGGER__
 
   JRUBY_NATIVE_BACKEND = JRubySupport.load_java_extension ? :java : :ruby
 
-  # --- JVMTI agent entry points -------------------------------------------
-  # The native JVMTI agent (org.ruby.debug.jvmti.AgentBridge) calls these ON the
-  # user thread at a breakpoint stop, streaming the Ruby-level stack: a begin, a
-  # sequence of (frame, its locals) read directly from JVM slots via JVMTI, then
-  # an end. We assemble them into a Ruby backtrace with per-frame locals — the
-  # data CRuby's debugger shows, obtained on JRuby without deadlock and without
-  # --debug. M5 will route the assembled stack into the real suspend/console flow.
+  # --- JVMTI control tier --------------------------------------------------
+  # The native JVMTI agent calls the __jvmti_* entry points below ON the user
+  # thread at a stop, streaming the Ruby stack (a begin, then (frame, *locals),
+  # then an end). DEBUGGER__::JVMTI assembles them and runs the stop handler.
+  # JRUBY_JVMTI_TIER is true when the agent is loaded; otherwise the debugger
+  # uses the global :line TracePoint tier. The agent -> Ruby surface is kept on
+  # DEBUGGER__ (where the agent's AgentBridge looks it up) and just delegates.
   if RUBY_ENGINE == 'jruby'
-    JVMTI_FRAMES = []  # accumulated during a stop: [{depth:, file:, line:, method:, locals:{}}]
+    require_relative 'jvmti'
 
-    def self.__jvmti_stack_begin(file, line)
-      JVMTI_FRAMES.clear
-      @jvmti_stop = { file: file.to_s, line: line.to_i }
-    end
+    JRUBY_JVMTI_TIER = JVMTI.available?
+    JVMTI.configure! if JRUBY_JVMTI_TIER
 
-    def self.__jvmti_frame(depth, file, line, method)
-      JVMTI_FRAMES << { depth: depth.to_i, file: file.to_s, line: line.to_i,
-                        method: method.to_s, locals: {} }
-    end
-
-    # value is the live IRubyObject read from the frame's JVM slot.
-    def self.__jvmti_frame_local(depth, name, value)
-      fr = JVMTI_FRAMES.find { |f| f[:depth] == depth.to_i }
-      fr[:locals][name.to_s] = value if fr
-    end
-
-    # JRuby compiles each Ruby method into several JVM methods (a primary one, a
-    # `**` keyword-args wrapper, a def-line stub) plus script/run bootstraps.
-    # Turn the raw JVMTI frames into a clean Ruby backtrace: keep one frame per
-    # logical Ruby frame (the one carrying locals / the real line), drop wrappers
-    # and bootstraps, and extract the Ruby method name.
-    def self.__jvmti_clean_frames
-      here = File.expand_path('../..', __dir__) # .../lib  (debugger's own code)
-      JVMTI_FRAMES.reject { |f|
-        m = f[:method]
-        f[:file].start_with?(here) ||
-          m.include?('**') || m.include?('{}') || m == 'run' ||
-          m.include?('script') || f[:line] <= 0
-      }.map { |f|
-        f.merge(name: jvmti_ruby_method_name(f[:method]))
-      }
-    end
-
-    # JRuby's synthetic JVM method name looks like "<emoji> def NAME #N" with a
-    # non-ASCII separator, so extract the ASCII identifier right after "def".
-    def self.jvmti_ruby_method_name(jvm_method)
-      words = jvm_method.to_s.scan(/[A-Za-z_]\w*/)
-      i = words.index('def')
-      (i && words[i + 1]) || '<main>'
-    end
-
-    def self.__jvmti_stack_end
-      frames = __jvmti_clean_frames
-      # Spike demonstration of full-stack capture with per-frame locals. M5 routes
-      # `frames` into the real suspend/console flow; until then only print under
-      # $DEBUG so it doesn't spam stderr.
-      if $DEBUG
-        $stderr.puts "[jvmti] stack @ #{@jvmti_stop[:file]}:#{@jvmti_stop[:line]} (#{frames.size} ruby frames)"
-        frames.each_with_index do |f, i|
-          locs = f[:locals].reject { |k, _| k == 'self' }
-                           .map { |k, v| "#{k}=#{v.inspect}" }.join(', ')
-          $stderr.puts "  ##{i} #{f[:name]} at #{f[:file]}:#{f[:line]}  {#{locs}}"
-        end
-      end
-      frames
-    rescue Exception => e # rubocop:disable Lint/RescueException
-      $stderr.puts "[jvmti] __jvmti_stack_end error: #{e.class}: #{e.message}"
-    end
+    def self.__jvmti_stack_begin(file, line); JVMTI.stack_begin(file, line); end
+    def self.__jvmti_frame(depth, file, line, method); JVMTI.frame(depth, file, line, method); end
+    def self.__jvmti_frame_local(depth, name, value); JVMTI.frame_local(depth, name, value); end
+    def self.__jvmti_stack_end; JVMTI.stack_end; end
+  else
+    JRUBY_JVMTI_TIER = false
   end
 
   SO_VERSION = VERSION unless defined?(SO_VERSION)

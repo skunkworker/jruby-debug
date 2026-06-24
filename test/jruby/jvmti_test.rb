@@ -1,0 +1,357 @@
+# frozen_string_literal: true
+
+require 'test/unit'
+require 'rbconfig'
+require 'tempfile'
+require 'timeout'
+require 'fileutils'
+
+# Tests for the JRuby JVMTI control tier (M5): the Ruby <-> native-agent control
+# channel (DEBUGGER__::JVMTI + org.ruby.debug.jvmti.Agent + debug_jvmti.c).
+#
+# These only run on JRuby AND only when the native agent can be built (a C/C++
+# compiler plus the JDK's jvmti.h are available); otherwise every test is
+# omitted, so the file is safe in the default run. Each test drives a real
+# subprocess:
+#
+#   jruby -J-agentpath:<agent> -Xjit.threshold=0 -r<preload> <app>
+#
+# where <preload> requires the gem, registers a DEBUGGER__::JVMTI.on_stop handler
+# that prints structured `OUT:` lines, and the test asserts on them.
+#
+#   jruby -Itest -Ilib test/jruby/jvmti_test.rb
+module DEBUGGER__
+  module JVMTITestSupport
+    REPO   = File.expand_path('../..', __dir__)
+    LIB    = File.join(REPO, 'lib')
+    AGENT_SRC = File.join(REPO, 'ext', 'debug', 'jvmti', 'debug_jvmti.c')
+    JAR    = File.join(LIB, 'debug', 'debug.jar')
+
+    module_function
+
+    def jruby?
+      RUBY_ENGINE == 'jruby'
+    end
+
+    # Prefer a JDK that actually ships jvmti.h: $JAVA_HOME (CI installs a full
+    # JDK) first, then JRuby's own java.home (often a JRE without headers).
+    def java_home
+      return @java_home if defined?(@java_home)
+      candidates = [ENV['JAVA_HOME'], (java.lang.System.getProperty('java.home') if jruby?)].compact
+      @java_home = candidates.find { |h| File.exist?(File.join(h, 'include', 'jvmti.h')) } || candidates.first
+    end
+
+    # Build the agent once into tmp/, reuse it. Returns the dylib/so path, or nil
+    # if it cannot be built (no compiler / no headers) -> tests omit.
+    def agent_lib
+      return @agent_lib if defined?(@agent_lib)
+      @agent_lib = build_agent
+    end
+
+    def build_agent
+      return nil unless jruby? && java_home && File.exist?(AGENT_SRC)
+      darwin = RbConfig::CONFIG['host_os'] =~ /darwin/
+      ext = darwin ? 'dylib' : 'so'
+      incdir = darwin ? 'darwin' : 'linux'
+      out = File.join(REPO, 'tmp', "libdebug_jvmti.#{ext}")
+      FileUtils.mkdir_p(File.dirname(out))
+      inc1 = File.join(java_home, 'include')
+      inc2 = File.join(inc1, incdir)
+      return nil unless File.exist?(File.join(inc1, 'jvmti.h'))
+      cc = ENV['CC'] || 'cc'
+      cmd = [cc, '-x', 'c++', '-std=c++11', '-shared', '-fPIC',
+             "-I#{inc1}", "-I#{inc2}", '-o', out, AGENT_SRC]
+      ok = system(*cmd, out: File::NULL, err: File::NULL)
+      ok && File.exist?(out) ? out : nil
+    end
+
+    # Standard preload prelude: require the gem so DEBUGGER__::JVMTI is set up
+    # with the agent detected. `body` registers the handler and breakpoints.
+    def preload(body)
+      <<~RUBY
+        $LOAD_PATH.unshift #{LIB.inspect}
+        require 'debug/jruby/native'
+        J = DEBUGGER__::JVMTI
+        STDOUT.sync = true
+        def emit(tag, msg = ''); puts "OUT:\#{tag}:\#{msg}"; end
+        #{body}
+      RUBY
+    end
+
+    # Run `app` as the main script with `preload_body` injected via -r, under the
+    # agent. Returns combined stdout+stderr.
+    def run_jvmti(app, preload_body, with_agent: true, timeout: 60)
+      lib = agent_lib
+      raise 'agent not built' if with_agent && !lib
+
+      Dir.mktmpdir('jvmti') do |dir|
+        pre = File.join(dir, 'preload.rb')
+        appf = File.join(dir, 'app.rb')
+        File.write(pre, preload(preload_body))
+        File.write(appf, app)
+
+        cmd = [RbConfig.ruby]
+        cmd << "-J-agentpath:#{lib}" if with_agent
+        cmd += ['-Xjit.threshold=0', "-r#{pre}", appf]
+
+        out = +''
+        IO.popen([{ 'JVMTI_DEBUG' => nil }, *cmd, { err: [:child, :out] }], 'r') do |io|
+          begin
+            Timeout.timeout(timeout) { out << io.read }
+          rescue Timeout::Error
+            Process.kill('KILL', io.pid) rescue nil
+          end
+        end
+        out
+      end
+    end
+  end
+
+  class JVMTIControlChannelTest < Test::Unit::TestCase
+    include JVMTITestSupport
+
+    def setup
+      omit 'JRuby-only' unless JVMTITestSupport.jruby?
+      omit 'native agent could not be built' unless JVMTITestSupport.agent_lib
+    end
+
+    APP = <<~APP
+      def calc(a)
+        b = a + 1
+        c = b * 2
+        c + 100
+      end
+      def run
+        x = calc(41)
+        puts "result=\#{x}"
+      end
+      run
+    APP
+
+    # The agent is live and the control channel reports its availability.
+    def test_agent_available
+      out = run_jvmti("puts 'done'", <<~RUBY)
+        emit('available', J.available?)
+      RUBY
+      assert_match(/OUT:available:true/, out, out)
+    end
+
+    # A dynamically-added breakpoint fires on the user thread with correct locals.
+    def test_dynamic_breakpoint_with_locals
+      out = run_jvmti(APP, <<~RUBY)
+        J.on_stop do |stop|
+          f = stop.frames.first
+          emit('stop', "\#{stop.line} a=\#{f.locals['a']} b=\#{f.locals['b']}")
+          J.continue
+        end
+        J.add_breakpoint(ARGV[0] || $0, 3)
+      RUBY
+      assert_match(/OUT:stop:3 a=41 b=42/, out, out)
+      assert_match(/result=184/, out, out)
+    end
+
+    # step :in advances to the next Ruby line and sees the newly-bound local.
+    def test_step_into
+      out = run_jvmti(APP, <<~RUBY)
+        J.on_stop do |stop|
+          f = stop.frames.first
+          emit('stop', "\#{stop.line} c=\#{f.locals['c'].inspect}")
+          if (@n ||= 0) < 1 then @n += 1; J.step(:in) else J.continue end
+        end
+        J.add_breakpoint($0, 3)
+      RUBY
+      # First stop line 3 (c nil), stepped stop line 4 (c=84).
+      assert_match(/OUT:stop:3 c=nil/, out, out)
+      assert_match(/OUT:stop:4 c=84/, out, out)
+    end
+
+    # Inner-frame stop still exposes OUTER-frame locals -- the headline capability
+    # the TracePoint tier cannot provide.
+    def test_outer_frame_locals
+      app = <<~APP
+        def inner(m)
+          product = m * 10
+          product
+        end
+        def outer(n)
+          label = "x"
+          inner(n + 1)
+        end
+        outer(5)
+      APP
+      out = run_jvmti(app, <<~RUBY)
+        J.on_stop do |stop|
+          names = stop.frames.map(&:name)
+          outer = stop.frames.find { |fr| fr.name == 'outer' }
+          emit('frames', names.join(','))
+          emit('outer', "n=\#{outer&.locals&.[]('n')}")
+          J.continue
+        end
+        J.add_breakpoint($0, 2)
+      RUBY
+      # Stopped in `inner`, yet the OUTER frame's local `n` (=5, from outer(5)) is
+      # visible -- the capability the TracePoint tier cannot provide. (Which exact
+      # locals appear depends on the JVM local-variable table's live ranges.)
+      assert_match(/OUT:frames:inner,outer/, out, out)
+      assert_match(/OUT:outer:n=5/, out, out)
+    end
+
+    # Frame#binding lets the console eval read a local at the stop point.
+    def test_frame_binding_eval
+      out = run_jvmti(APP, <<~RUBY)
+        J.on_stop do |stop|
+          b = stop.frames.first.binding
+          emit('eval', b.eval('a * 2'))
+          J.continue
+        end
+        J.add_breakpoint($0, 3)
+      RUBY
+      assert_match(/OUT:eval:82/, out, out)
+    end
+
+    # Two breakpoints both fire.
+    def test_multiple_breakpoints
+      out = run_jvmti(APP, <<~RUBY)
+        J.on_stop do |stop|
+          emit('stop', stop.line)
+          J.continue
+        end
+        J.add_breakpoint($0, 2)
+        J.add_breakpoint($0, 4)
+      RUBY
+      assert_match(/OUT:stop:2/, out, out)
+      assert_match(/OUT:stop:4/, out, out)
+    end
+
+    # A removed breakpoint never fires.
+    def test_remove_breakpoint
+      out = run_jvmti(APP, <<~RUBY)
+        J.on_stop { |stop| emit('stop', stop.line); J.continue }
+        id = J.add_breakpoint($0, 3)
+        emit('removed', J.remove_breakpoint(id))
+      RUBY
+      assert_match(/OUT:removed:true/, out, out)
+      refute_match(/OUT:stop:/, out, "removed breakpoint must not fire\n#{out}")
+      assert_match(/result=184/, out, out)
+    end
+
+    # A breakpoint added before the target's class is prepared is registered
+    # pending and binds on ClassPrepare (here: the bp is added in the -r preload,
+    # before the main script's class is parsed/prepared, then fires on run).
+    def test_pending_breakpoint_binds_on_class_prepare
+      out = run_jvmti(APP, <<~RUBY)
+        J.on_stop { |stop| emit('stop', "\#{stop.line} a=\#{stop.frames.first.locals['a']}"); J.continue }
+        emit('pending', J.add_breakpoint($0, 2)) # added before app.rb's class prepares
+      RUBY
+      assert_match(/OUT:pending:\d+/, out, out)
+      assert_match(/OUT:stop:2 a=41/, out, out)
+    end
+
+    # step :over does not descend into a called method.
+    def test_step_over
+      app = <<~APP
+        def helper(z); z + 1; end
+        def main
+          a = 1
+          b = helper(a)
+          c = b + 1
+          c
+        end
+        main
+      APP
+      out = run_jvmti(app, <<~RUBY)
+        J.on_stop do |stop|
+          emit('stop', "\#{stop.line} \#{stop.frames.first.name}")
+          if (@n ||= 0) < 1 then @n += 1; J.step(:over) else J.continue end
+        end
+        J.add_breakpoint($0, 4) # b = helper(a)
+      RUBY
+      # After step-over from line 4 we land on line 5 still in `main`, not inside helper.
+      assert_match(/OUT:stop:4 main/, out, out)
+      assert_match(/OUT:stop:5 main/, out, "step :over should stay in main\n#{out}")
+    end
+  end
+
+  # ---- Negative tests --------------------------------------------------------
+  class JVMTINegativeTest < Test::Unit::TestCase
+    include JVMTITestSupport
+
+    def setup
+      omit 'JRuby-only' unless JVMTITestSupport.jruby?
+      omit 'native agent could not be built' unless JVMTITestSupport.agent_lib
+    end
+
+    # Without -agentpath the control channel is unavailable and degrades to
+    # no-ops -- the gem must not crash.
+    def test_agent_absent_degrades_gracefully
+      out = run_jvmti(<<~APP, <<~RUBY, with_agent: false)
+        puts 'app-ran'
+      APP
+        emit('available', J.available?)
+        emit('add', J.add_breakpoint($0, 1).inspect)
+        emit('remove', J.remove_breakpoint(123))
+        J.step(:in)      # must be a safe no-op
+        J.continue       # must be a safe no-op
+        emit('survived', true)
+      RUBY
+      assert_match(/OUT:available:false/, out, out)
+      assert_match(/OUT:add:nil/, out, out)
+      assert_match(/OUT:remove:false/, out, out)
+      assert_match(/OUT:survived:true/, out, out)
+      assert_match(/app-ran/, out, out)
+    end
+
+    # Removing an unknown id returns false, not an error.
+    def test_remove_unknown_id_is_false
+      out = run_jvmti("puts 'ok'", <<~RUBY)
+        emit('remove', J.remove_breakpoint(999999))
+      RUBY
+      assert_match(/OUT:remove:false/, out, out)
+      assert_match(/\bok\b/, out, out)
+    end
+
+    # A breakpoint on a non-executable / non-existent line never fires but does
+    # not hang or crash the program.
+    def test_breakpoint_on_dead_line_never_fires
+      out = run_jvmti(<<~APP, <<~RUBY)
+        def f(x); x; end
+        puts f(7)
+      APP
+        J.on_stop { |s| emit('stop', s.line); J.continue }
+        emit('id', J.add_breakpoint($0, 999).inspect)  # line 999 doesn't exist
+      RUBY
+      assert_match(/OUT:id:\d+/, out, out) # registered (pending) but...
+      refute_match(/OUT:stop:/, out, "dead-line breakpoint must not fire\n#{out}")
+      assert_match(/\b7\b/, out, out)       # program still completes
+    end
+
+    # An exception raised inside the stop handler must not crash the JVMTI
+    # callback: the agent continues and the program completes.
+    def test_handler_exception_is_contained
+      out = run_jvmti(<<~APP, <<~RUBY)
+        def g(x); y = x + 1; y; end
+        puts g(10)
+      APP
+        J.on_stop { |s| raise 'boom in handler' }
+        J.add_breakpoint($0, 1)
+      RUBY
+      assert_match(/stop handler error.*boom in handler/, out, out)
+      assert_match(/\b11\b/, out, "program must still complete after handler error\n#{out}")
+    end
+
+    # add_breakpoint with a bogus line type is rejected without raising.
+    def test_add_breakpoint_validates_line
+      out = run_jvmti("puts 'ok'", <<~RUBY)
+        begin
+          emit('bad', J.add_breakpoint($0, 'not-a-line').inspect)
+        rescue => e
+          emit('err', e.class)
+        end
+      RUBY
+      # Integer('not-a-line') raises ArgumentError inside add_breakpoint; the
+      # tier surfaces it as an error rather than a silent mis-set breakpoint.
+      assert_match(/OUT:(bad:nil|err:ArgumentError)/, out, out)
+      assert_match(/\bok\b/, out, out)
+    end
+  end
+end

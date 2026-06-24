@@ -20,9 +20,30 @@ if RUBY_ENGINE == "jruby"
     puts "#{DEBUG_JAR} built."
   end
 
+  AGENT_SRC = "ext/debug/jvmti/debug_jvmti.c"
+  AGENT_EXT = RbConfig::CONFIG["host_os"] =~ /darwin/ ? "dylib" : "so"
+  AGENT_INC = RbConfig::CONFIG["host_os"] =~ /darwin/ ? "darwin" : "linux"
+  AGENT_LIB = "tmp/libdebug_jvmti.#{AGENT_EXT}"
+
+  desc "Compile the native JVMTI agent (#{AGENT_LIB}); needs a C++ compiler + JDK headers"
+  task :compile_agent do
+    jh = ENV["JAVA_HOME"]
+    jh ||= `jruby -e 'print Java::JavaLang::System.getProperty("java.home")'`.strip
+    inc = File.join(jh, "include")
+    unless File.exist?(File.join(inc, "jvmti.h"))
+      warn "jvmti.h not found under #{inc}; set JAVA_HOME to a JDK. Skipping agent build."
+      next
+    end
+    mkdir_p "tmp"
+    sh ENV["CC"] || "cc", "-x", "c++", "-std=c++11", "-shared", "-fPIC",
+       "-I#{inc}", "-I#{File.join(inc, AGENT_INC)}", "-o", AGENT_LIB, AGENT_SRC
+    puts "#{AGENT_LIB} built."
+  end
+
   desc "Remove the built Java extension"
   task :clobber do
     rm_f DEBUG_JAR
+    rm_f AGENT_LIB
     rm_rf "tmp/java_classes"
   end
 
