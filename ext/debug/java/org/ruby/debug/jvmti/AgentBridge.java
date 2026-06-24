@@ -40,9 +40,12 @@ public final class AgentBridge {
         }
     }
 
-    /** Stop point reached at file:line; begins a fresh stack report. */
-    public static void onStackBegin(String file, int line) {
-        call("__jvmti_stack_begin", file, line);
+    /**
+     * Stop point reached at file:line; begins a fresh stack report. bpId is the
+     * breakpoint that fired (>0), or -1 for a step stop.
+     */
+    public static void onStackBegin(String file, int line, int bpId) {
+        call("__jvmti_stack_begin", file, line, bpId);
     }
 
     /** One Ruby frame: stack depth, source file, line, method name. */

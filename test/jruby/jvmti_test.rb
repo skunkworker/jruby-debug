@@ -353,6 +353,39 @@ module DEBUGGER__
       out = run_console(APP, %w[c])
       assert_match(/RESULT=61/, out, out)
     end
+
+    # A method/loop app for conditional + oneshot breakpoints.
+    LOOP_APP = <<~APP
+      require 'debug/session'
+      DEBUGGER__.start no_sigint_hook: true, nonstop: true
+      def visit(n)
+        v = n * 2
+        v
+      end
+      __BP__
+      total = 0
+      (1..5).each { |k| total += visit(k) }
+      puts "TOTAL=\#{total}"
+    APP
+
+    # A conditional breakpoint only stops when its condition holds.
+    def test_console_conditional_breakpoint
+      app = LOOP_APP.sub('__BP__',
+        "DEBUGGER__::SESSION.add_line_breakpoint(__FILE__, 4, cond: 'n == 3')")
+      out = run_console(app, %w[p\ n c])
+      assert_match(/=>\s*3\b/, out, "conditional bp should stop only when n==3\n#{out}")
+      assert_match(/TOTAL=30/, out, out)
+    end
+
+    # A oneshot (tbreak) breakpoint stops exactly once.
+    def test_console_oneshot_breakpoint
+      app = LOOP_APP.sub('__BP__',
+        "DEBUGGER__::SESSION.add_line_breakpoint(__FILE__, 4, oneshot: true)")
+      out = run_console(app, %w[p\ n c])
+      stops = out.scan(/\(rdbg\) p n/).size
+      assert_equal 1, stops, "oneshot breakpoint should stop exactly once\n#{out}"
+      assert_match(/TOTAL=30/, out, out)
+    end
   end
 
   # ---- Negative tests --------------------------------------------------------

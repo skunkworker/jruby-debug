@@ -198,21 +198,22 @@ static void bind_against_loaded(jvmtiEnv *jvmti, bp_t *bp) {
 }
 
 /* Stream the whole Ruby stack (frames + locals) to Ruby, then let Ruby's stop
- * handler run the console on this thread. Returns when the handler returns. */
+ * handler run the console on this thread. Returns when the handler returns.
+ * bp_id is the breakpoint that fired (>0), or -1 for a step stop. */
 static void report_stop(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
-                        const char *file, int line) {
+                        const char *file, int line, int bp_id) {
     jclass bridge = jni->FindClass("org/ruby/debug/jvmti/AgentBridge");
     clear_ex(jni);
     if (!bridge) return;
     jmethodID onFrame = jni->GetStaticMethodID(bridge, "onFrame", "(ILjava/lang/String;ILjava/lang/String;)V");
     jmethodID onLocal = jni->GetStaticMethodID(bridge, "onLocal", "(ILjava/lang/String;Ljava/lang/Object;)V");
-    jmethodID onBegin = jni->GetStaticMethodID(bridge, "onStackBegin", "(Ljava/lang/String;I)V");
+    jmethodID onBegin = jni->GetStaticMethodID(bridge, "onStackBegin", "(Ljava/lang/String;II)V");
     jmethodID onEnd   = jni->GetStaticMethodID(bridge, "onStackEnd", "()V");
     clear_ex(jni);
     if (!(onFrame && onLocal && onBegin && onEnd)) return;
 
     jstring f = jni->NewStringUTF(file);
-    jni->CallStaticVoidMethod(bridge, onBegin, f, (jint)line);
+    jni->CallStaticVoidMethod(bridge, onBegin, f, (jint)line, (jint)bp_id);
     clear_ex(jni);
     jni->DeleteLocalRef(f);
 
@@ -300,7 +301,7 @@ cb_single_step(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
     jvmti->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_SINGLE_STEP, thread);
     g_step_mode = STEP_NONE;
     g_stop_depth = ruby_depth(jvmti, thread);
-    report_stop(jvmti, jni, thread, fbuf, line);
+    report_stop(jvmti, jni, thread, fbuf, line, -1);
 }
 
 static void JNICALL
@@ -310,7 +311,15 @@ cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
     int line = is_ruby_frame(jvmti, method, fbuf, sizeof(fbuf)) ? line_for(jvmti, method, location) : -1;
     g_step_last_line = line;
     g_stop_depth = ruby_depth(jvmti, thread);
-    report_stop(jvmti, jni, thread, line >= 0 ? fbuf : "", line);
+    /* Identify which registered breakpoint fired (match method + location). */
+    int bp_id = -1;
+    for (int i = 0; i < MAX_BP; i++) {
+        if (g_bps[i].id && g_bps[i].bound &&
+            g_bps[i].method == method && g_bps[i].location == location) {
+            bp_id = g_bps[i].id; break;
+        }
+    }
+    report_stop(jvmti, jni, thread, line >= 0 ? fbuf : "", line, bp_id);
 }
 
 /* ---- Ruby -> agent native methods (org.ruby.debug.jvmti.Agent) ------------ */

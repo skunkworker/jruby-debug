@@ -225,6 +225,7 @@ module DEBUGGER__
     # No process-global :line TracePoint, no `--debug`.
     def setup_jvmti_breakpoint
       @jvmti_bp_id = DEBUGGER__::JVMTI.add_breakpoint(@path, @line)
+      DEBUGGER__::JVMTI.register_breakpoint(@jvmti_bp_id, self)
 
       # If the target file is already loaded but the breakpoint didn't bind, the
       # line is in interpreted code JRuby never compiled to JVM bytecode, so it
@@ -244,6 +245,7 @@ module DEBUGGER__
     # Remove the agent breakpoint (if any) on delete, then the base disable.
     def disable
       if @jvmti_bp_id
+        DEBUGGER__::JVMTI.unregister_breakpoint(@jvmti_bp_id)
         DEBUGGER__::JVMTI.remove_breakpoint(@jvmti_bp_id)
         @jvmti_bp_id = nil
       end

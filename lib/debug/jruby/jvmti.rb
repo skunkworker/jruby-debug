@@ -107,9 +107,23 @@ module DEBUGGER__
       # --- agent -> Ruby upcalls (called by AgentBridge) --------------------
       # The agent streams a stop as: begin, (frame, *locals)..., end.
 
-      def stack_begin(file, line)
+      def stack_begin(file, line, bp_id = -1)
         @raw_frames = []
-        @stop_at = [file.to_s, line.to_i]
+        @stop_at = [file.to_s, line.to_i, bp_id.to_i]
+      end
+
+      # The gem registers the LineBreakpoint behind each agent id so the stop
+      # handler can apply its condition/oneshot/commands.
+      def register_breakpoint(id, bp)
+        (@bp_registry ||= {})[Integer(id)] = bp if id
+      end
+
+      def unregister_breakpoint(id)
+        @bp_registry&.delete(Integer(id)) if id
+      end
+
+      def breakpoint_for(id)
+        id && id > 0 ? @bp_registry&.[](id) : nil
       end
 
       def frame(depth, file, line, method)
@@ -123,7 +137,7 @@ module DEBUGGER__
       end
 
       def stack_end
-        stop = Stop.new(@stop_at[0], @stop_at[1], clean_frames(@raw_frames))
+        stop = Stop.new(@stop_at[0], @stop_at[1], clean_frames(@raw_frames), @stop_at[2])
         @on_stop ? @on_stop.call(stop) : continue
       rescue Exception => e # rubocop:disable Lint/RescueException
         # A stop handler must never throw back into the JVMTI callback.
@@ -212,9 +226,9 @@ module DEBUGGER__
       end
     end
 
-    # A whole stop: the triggering file/line and the cleaned Ruby frames
-    # (innermost first).
-    Stop = Struct.new(:path, :line, :frames) do
+    # A whole stop: the triggering file/line, the cleaned Ruby frames (innermost
+    # first), and the breakpoint id that fired (>0) or -1 for a step stop.
+    Stop = Struct.new(:path, :line, :frames, :bp_id) do
       def location
         "#{path}:#{line}"
       end

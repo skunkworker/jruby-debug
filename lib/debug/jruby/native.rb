@@ -93,7 +93,7 @@ module DEBUGGER__
     JRUBY_JVMTI_TIER = JVMTI.available?
     JVMTI.configure! if JRUBY_JVMTI_TIER
 
-    def self.__jvmti_stack_begin(file, line); JVMTI.stack_begin(file, line); end
+    def self.__jvmti_stack_begin(file, line, bp_id); JVMTI.stack_begin(file, line, bp_id); end
     def self.__jvmti_frame(depth, file, line, method); JVMTI.frame(depth, file, line, method); end
     def self.__jvmti_frame_local(depth, name, value); JVMTI.frame_local(depth, name, value); end
     def self.__jvmti_stack_end; JVMTI.stack_end; end

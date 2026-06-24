@@ -110,8 +110,11 @@ reports it and the debugger warns rather than failing silently (use the `--debug
 TracePoint tier for those). Locals reflect the JVM local-variable table's live
 ranges (a variable may not appear before its first assignment's range); writing
 to a local via `eval` does not propagate to the real frame (reads work).
-Stop-the-world for other threads and per-platform agent packaging are not yet
-done (M6.4–M6.5).
+Conditional and oneshot (`tbreak`) breakpoints and `pre`/`do` commands work for
+**method**-level lines; a breakpoint inside a **block** maps to the block's
+enclosing line and block parameters are not captured, so block-local conditions
+don't evaluate (use a method-level line). Stop-the-world for other threads and
+per-platform agent packaging are not yet done (M6.4–M6.5).
 
 ## Architecture
 

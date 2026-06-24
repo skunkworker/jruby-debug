@@ -268,7 +268,31 @@ module DEBUGGER__
     # suspend directly; the frames (with per-frame, incl. OUTER, locals) come
     # from the agent instead of capture_frames.
     def on_jvmti_stop stop
-      suspend :line, jvmti_frames: DEBUGGER__::JVMTI.frame_infos(stop)
+      frames = DEBUGGER__::JVMTI.frame_infos(stop)
+      bp = DEBUGGER__::JVMTI.breakpoint_for(stop.bp_id)
+
+      if bp
+        # Conditional breakpoint: skip the stop if the condition is false.
+        if bp.cond
+          top = frames.first
+          unless top && bp.safe_eval(top.binding, bp.cond)
+            return DEBUGGER__::JVMTI.continue
+          end
+        end
+
+        # tbreak / oneshot: remove the agent breakpoint after this hit.
+        bp.delete if bp.oneshot
+
+        # pre / do commands, mirroring Breakpoint#suspend.
+        if bp.command
+          provider, pre_cmds, do_cmds = bp.command
+          nonstop = true if do_cmds
+          cmds = [*pre_cmds&.split(';;'), *do_cmds&.split(';;')]
+          SESSION.add_preset_commands provider, cmds, kick: false, continue: nonstop
+        end
+      end
+
+      suspend :line, jvmti_frames: frames, bp: bp
     end
 
     def suspend event, tp = nil, bp: nil, sig: nil, postmortem_frames: nil, replay_frames: nil, postmortem_exc: nil, jvmti_frames: nil
