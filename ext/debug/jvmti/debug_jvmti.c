@@ -31,6 +31,10 @@ static jmethodID g_bp_method = NULL;
 static jlocation g_bp_location = 0;
 static int       g_bp_bound = 0;
 
+/* single-step demo state: after a breakpoint, step to the next few Ruby lines */
+static int g_step_remaining = 0;
+static int g_step_last_line = -1;
+
 static void check(jvmtiError err, const char *what) {
     if (err != JVMTI_ERROR_NONE) {
         fprintf(stderr, "[jvmti] ERROR %d at %s\n", (int)err, what);
@@ -138,6 +142,28 @@ cb_class_prepare(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread, jclass klass) {
     jvmti->Deallocate((unsigned char *)methods);
 }
 
+/* Fires on every bytecode of a stepping thread; we report only when execution
+   reaches a new Ruby line in a Ruby frame (step granularity = Ruby line). This
+   is the primitive `step`/`next`/`finish` build on (next/finish add frame-depth
+   checks via GetFrameCount). */
+static void JNICALL
+cb_single_step(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
+               jmethodID method, jlocation location) {
+    char fbuf[1024];
+    if (!is_ruby_frame(jvmti, method, fbuf, sizeof(fbuf))) return;
+    int line = line_for(jvmti, method, location);
+    if (line < 0 || line == g_step_last_line) return;   /* same line / no info */
+    g_step_last_line = line;
+
+    char *mn = NULL; jvmti->GetMethodName(method, &mn, NULL, NULL);
+    fprintf(stderr, "[jvmti] step -> %s:%d in %s\n", fbuf, line, mn ? mn : "?");
+    if (mn) jvmti->Deallocate((unsigned char *)mn);
+
+    if (--g_step_remaining <= 0) {
+        jvmti->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_SINGLE_STEP, thread);
+    }
+}
+
 static void JNICALL
 cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
               jmethodID method, jlocation location) {
@@ -202,6 +228,14 @@ cb_breakpoint(jvmtiEnv *jvmti, JNIEnv *jni, jthread thread,
         if (bridge && onEnd) jni->CallStaticVoidMethod(bridge, onEnd);
         clear_ex(jni);
     }
+
+    /* M4 demo: after reporting the stop, single-step to the next 3 Ruby lines to
+       prove the stepping primitive. The real tier enables/disables this per the
+       s/n/finish command via the Ruby->agent control channel (M5). */
+    g_step_remaining = 3;
+    g_step_last_line = g_target_line;
+    jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_SINGLE_STEP, thread);
+
     if (mname) jvmti->Deallocate((unsigned char *)mname);
     if (ti.name) jvmti->Deallocate((unsigned char *)ti.name);
 }
@@ -239,6 +273,7 @@ Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
     jvmtiEventCallbacks cbs; memset(&cbs, 0, sizeof(cbs));
     cbs.ClassPrepare = cb_class_prepare;
     cbs.Breakpoint   = cb_breakpoint;
+    cbs.SingleStep   = cb_single_step;
     check(g_jvmti->SetEventCallbacks(&cbs, sizeof(cbs)), "SetEventCallbacks");
 
     check(g_jvmti->SetEventNotificationMode(JVMTI_ENABLE, JVMTI_EVENT_CLASS_PREPARE, NULL),
