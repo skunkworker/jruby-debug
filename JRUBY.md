@@ -175,3 +175,103 @@ $ jruby -S rake compile          # debug.jar
 $ jruby -S rake compile_agent    # native JVMTI agent (optional; needs a JDK)
 $ jruby -S rake test_jruby       # runs both test files
 ```
+
+## Known shortcomings (JVMTI tier)
+
+These are inherent to how JRuby compiles Ruby to the JVM and how JVMTI exposes
+it. Keep them in mind before relying on the tier in a given scenario.
+
+* **Interpreted code can't be trapped.** Small methods and methods in
+  `require`d files are run by JRuby's interpreter (AST), not compiled to a JVM
+  method with a line table — even under `-Xcompile.mode=FORCE`. A breakpoint
+  there never binds (`DEBUGGER__::JVMTI.bound?(id)` is false) and the debugger
+  warns. The main script and methods JRuby compiles do work. For interpreted
+  lines, use the `--debug` TracePoint tier (run without the agent).
+* **Block-line breakpoints are imprecise.** A breakpoint inside a block maps to
+  the block's enclosing line and block parameters are not captured, so
+  block-local conditions don't evaluate. Set the breakpoint on a method-level
+  line instead.
+* **Locals follow the JVM local-variable table's live ranges.** A variable may
+  not appear before its first assignment's range; and `eval`-ing an assignment
+  to a local does not propagate back to the real frame (reads work, writes
+  don't).
+* **No stop-the-world.** Other threads keep running while one thread is stopped
+  (see the M6.4 investigation below).
+* **Backtrace parameter values** (`Klass#meth(arg=val)`) are not shown — the
+  agent reports all locals of a frame but not which are parameters.
+
+## M6.4 investigation: stop-the-world (attempted, reverted)
+
+Stop-the-world — pausing other user threads while one thread is stopped — was
+built end-to-end and then **reverted** because the integration deadlocks. This
+section records the design, what worked, and exactly why, so a future attempt
+doesn't start from scratch.
+
+### Why the gem's own mechanism doesn't apply
+
+On CRuby/`--debug`, the gem pauses other threads with a process-global `:line`
+TracePoint (`Session#thread_stopper`) that makes each other thread run
+`ThreadClient#on_pause` when it next hits a line. On the JVMTI tier there is no
+`--debug`, so that TracePoint never fires and worker threads are never even
+registered as `ThreadClient`s (no `:thread_begin` events either). So the tier
+needs a different mechanism: JVMTI `SuspendThread`/`ResumeThread`.
+
+### What was built (and worked in isolation)
+
+* Agent natives `nSuspendOthers([Ljava/lang/Thread;)V` / `nResumeAll()V`, plus
+  the `can_suspend` capability; suspended threads tracked as JNI global refs and
+  resumed on continue.
+* `Agent.suspendOthers(Thread[])` / `resumeAll()`, and Ruby
+  `DEBUGGER__::JVMTI.suspend_others(threads)` / `resume_others`.
+* Ruby `Thread` → backing `java.lang.Thread` via
+  `JRuby.reference(t).java_send(:getNativeThread)` (the method is overloaded, so
+  the zero-arg form must be dispatched explicitly with `java_send`).
+* Wired into `Session#stop_all_threads` / `restart_all_threads` (the gem's own
+  subsession hooks), gated on the tier, with an escape hatch env var.
+
+**In isolation it works:** suspending *only* a known worker thread and then
+sleeping on the main thread froze the worker's shared counter exactly (measured
+delta = 0). The native suspend/resume path is correct.
+
+### Why it was reverted — the deadlock
+
+The blocker is **identifying the safe set of threads to suspend**. Because the
+gem doesn't track worker threads on this tier, the set has to be derived from
+`Thread.list`. At an actual stop, `Thread.list` contains more than the user's
+worker threads:
+
+* infrastructure threads such as `Finalizer`, and
+* a **transient console/IO thread that only exists during the stop** (not
+  present when you enumerate threads before the breakpoint).
+
+Suspending that transient console/IO thread hangs the session: the console can
+no longer read the next command (tracing showed `stop_all_threads` suspending 3
+threads, then no further progress). Suspending `Finalizer` is independently
+unsafe. This is the same self-debug deadlock class that made the in-process JDI
+approach unviable (see Part A of the plan): hard-suspending a thread that holds a
+lock the debugger itself needs.
+
+Excluding the debugger's known management threads (`@session_server`,
+`@ui.reader_thread`) and `@th_clients` marked management was **not sufficient** —
+the problematic thread isn't tracked there, and the transient thread varies per
+run, so a static denylist is fragile.
+
+### What a future attempt needs
+
+* A **reliable enumeration of just the user's Ruby worker threads**, e.g. via
+  JRuby's thread service (`runtime.getThreadService.getActiveRubyThreads`) mapped
+  to `java.lang.Thread`s, rather than `Thread.list`; plus an explicit denylist of
+  JVM/JRuby infra threads (`Finalizer`, `Reference Handler`, `Signal Dispatcher`,
+  the agent/console/IO threads, JIT/GC threads).
+* Verification that no suspended thread holds a lock the console path
+  (reline/IO/`puts`) needs — ideally suspend lazily/cooperatively (ask threads to
+  park at a safe point) instead of hard `SuspendThread`, or only suspend threads
+  that are demonstrably running user Ruby code.
+* A **multi-threaded test soak** (the regression that bit here only appears with a
+  live worker thread and only intermittently, because the transient thread is
+  timing-dependent). The reverted code froze a worker counter correctly in the
+  best case but hung in the general case.
+
+Until then, other threads keep running during a stop. For multi-threaded
+debugging on JRuby, the `--debug` TracePoint tier (no agent) provides working
+stop-the-world.
