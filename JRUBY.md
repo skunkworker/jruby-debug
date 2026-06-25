@@ -171,6 +171,33 @@ interpreted-line and stop-the-world limitations above apply over DAP too. The
 console-only `binding.break` gap (above) also applies — set a `b file:line`
 breakpoint from the client instead.
 
+### CDP / Chrome DevTools
+
+The JVMTI tier also works through the gem's **CDP front-end** (`server_cdp.rb`),
+so Chrome DevTools (or any CDP client) can debug JRuby. CDP shares `server.rb`
+and `server_dap.rb` with DAP, so the same two JRuby fixes (UNIX-domain server,
+optional `irb/completion`) unblock it — **no CDP-specific change was needed**.
+
+Run it over TCP like CRuby:
+
+```console
+$ rdbg --open --port=12345 your_script.rb   # then point Chrome's inspector at it
+```
+
+Verified end-to-end (`test/jruby/jvmti_cdp_test.rb`, the CDP analogue of the DAP
+test): GET `/json` discovery, a WebSocket upgrade on `/<uuid>`, the boot
+handshake (`Runtime.enable` / `Debugger.enable` / `runIfWaitingForDebugger`), and
+a `Debugger.setBreakpointByUrl` whose JVMTI stop arrives as a `Debugger.paused`
+event — the stopped frame appears in `callFrames` (e.g. `add` at the breakpoint
+line) and the frame's locals come back from `Runtime.getProperties` over the
+`local` scope (e.g. `a`, `b`).
+
+One behavioural difference from CRuby: `rdbg -O` does **not** stop at program
+entry on the JVMTI tier (there is no `--debug` TracePoint to land the initial
+stop), so the program runs to the first JVMTI breakpoint instead of pausing at
+`<main>` first. The interpreted-line, stop-the-world, and console-only
+`binding.break` limitations above apply over CDP too.
+
 ## Architecture
 
 * `lib/debug/frame_info.rb` selects the native backend by `RUBY_ENGINE`: the C
@@ -220,7 +247,13 @@ dead-line breakpoint, interpreted-line reported unbound, contained handler
 exception, line validation). It self-builds the agent and omits when JRuby/JDK
 headers/compiler are unavailable.
 
-Both files are omitted on non-JRuby engines.
+`test/jruby/jvmti_dap_test.rb` and `test/jruby/jvmti_cdp_test.rb` drive the JVMTI
+tier through the **DAP** and **CDP** front-ends respectively: each launches a
+debuggee under `rdbg --open` (auto-injecting the agent), connects a minimal
+protocol client (UNIX socket for DAP, HTTP `/json` + WebSocket for CDP), sets a
+breakpoint, and asserts the JVMTI stop surfaces with the right frame and locals.
+
+These files are omitted on non-JRuby engines.
 
 ```console
 $ jruby -S rake compile          # debug.jar

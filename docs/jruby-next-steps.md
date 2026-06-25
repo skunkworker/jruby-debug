@@ -17,7 +17,8 @@ Two JRuby tiers exist:
   values, and **DAP / VS Code** — all without `--debug`.
 
 Done so far: M1–M6.3b, M6.5 (build-on-demand packaging), M6.6 (parity audit),
-plus follow-ups #1 (backtrace param values) and #3 (DAP/VS Code).
+plus follow-ups #1 (backtrace param values), #3 (DAP/VS Code), and #5 (CDP /
+Chrome DevTools).
 
 Known gaps carried in `JRUBY.md`: interpreted-line breakpoints, block-line
 breakpoints, write-back of `eval`'d locals, stop-the-world (M6.4, attempted +
@@ -66,11 +67,17 @@ box without a C++ toolchain or JDK headers falls back to the TracePoint tier.
 ships them (or a `java`-platform variant that bundles them), with the
 build-on-demand path as the fallback.
 
-### 5. CDP (Chrome DevTools) on JRuby
-The DAP fixes (UNIXServer, optional `irb/completion`) likely also help the CDP
-front-end (`server_cdp.rb`), which shares `server.rb`. **Next:** verify a CDP
-session on the JVMTI tier the way `jvmti_dap_test.rb` verifies DAP, and fix any
-remaining JRuby socket/parser incompatibilities.
+### 5. CDP (Chrome DevTools) on JRuby — **done**
+The DAP fixes (UNIXServer, optional `irb/completion`) also carry the CDP
+front-end (`server_cdp.rb`), which shares `server.rb`. Verified end-to-end on the
+JVMTI tier by `test/jruby/jvmti_cdp_test.rb` (the CDP analogue of
+`jvmti_dap_test.rb`): GET `/json` discovery → WebSocket upgrade → boot handshake
+→ `Debugger.setBreakpointByUrl` → a JVMTI stop surfaces as `Debugger.paused`
+with the stopped Ruby frame in `callFrames` and the frame's locals via
+`Runtime.getProperties`. No CDP-specific JRuby fix was needed. One behavioural
+difference from CRuby: `rdbg -O` does **not** stop at program entry on the JVMTI
+tier (no `--debug` TracePoint to land the initial stop) — the program runs to the
+first JVMTI breakpoint instead.
 
 ### 6. Java-awareness features (the differentiators)
 Capabilities the CRuby debugger categorically cannot have, sketched in the plan's
@@ -91,7 +98,6 @@ end-to-end, and confirm the DAP test runs on CI.
 
 ## Recommended order
 
-**5 (CDP) and 1 (`binding.break`)** are the next high-value, contained items now
-that DAP works. Hold **3 (stop-the-world)** until there's a concrete
-multi-threaded use case (deadlock risk is documented). **6** is the long-term
-differentiator.
+With **5 (CDP)** done, **1 (`binding.break`)** is the next high-value, contained
+item. Hold **3 (stop-the-world)** until there's a concrete multi-threaded use
+case (deadlock risk is documented). **6** is the long-term differentiator.
