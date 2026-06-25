@@ -287,6 +287,22 @@ module DEBUGGER__
       assert_match(/OUT:strings:true/, out, "should count >= 2000 live RubyStrings\n#{out}")
       assert_match(/OUT:missing:nil/, out, "an unloaded class name yields nil\n#{out}")
     end
+
+    # Java-awareness (#6): a live-heap class histogram, sorted by instance count,
+    # with prettified class names. java.lang.String is always present and plentiful.
+    def test_heap_histogram
+      out = run_jvmti("puts 'done'", <<~RUBY)
+        $keep = Array.new(3000) { |i| "jvmti_histo_marker_\#{i}" }
+        rows = J.heap_histogram(10)
+        emit('rows', rows.is_a?(Array) && !rows.empty?)
+        s = rows.find { |name, _c, _b| name == 'java.lang.String' }
+        emit('string_row', (s && s[1] >= 3000 && s[2] > 0) ? true : false)
+        emit('sorted', rows.each_cons(2).all? { |a, b| a[1] >= b[1] })
+      RUBY
+      assert_match(/OUT:rows:true/, out, "histogram should be a non-empty array\n#{out}")
+      assert_match(/OUT:string_row:true/, out, "java.lang.String row should count the markers with bytes\n#{out}")
+      assert_match(/OUT:sorted:true/, out, "rows should be sorted by instance count desc\n#{out}")
+    end
   end
 
   # ---- Console integration (M6): b file:line -> real console -----------------
@@ -431,6 +447,26 @@ module DEBUGGER__
       assert_match(/DONE/, out, out)
     end
 
+    # Java-awareness (#6): `info heap N` prints a top-N live-heap class histogram.
+    def test_console_info_heap
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        $keep = Array.new(3000) { |i| "info_heap_marker_\#{i}" }
+        def here
+          x = 1
+          binding.break
+          x
+        end
+        here
+        puts "DONE"
+      APP
+      out = run_console(app, ['info heap 5', 'c'])
+      assert_match(/INSTANCES\s+BYTES\s+CLASS/, out, "should print a histogram header\n#{out}")
+      assert_match(/\d+\s+\d+\s+java\.lang\.String/, out, "java.lang.String should appear with a count\n#{out}")
+      assert_match(/DONE/, out, out)
+    end
+
     # A method/loop app for conditional + oneshot breakpoints.
     LOOP_APP = <<~APP
       require 'debug/session'
@@ -569,6 +605,7 @@ module DEBUGGER__
         emit('add', J.add_breakpoint($0, 1).inspect)
         emit('remove', J.remove_breakpoint(123))
         emit('instances', J.count_instances('org.jruby.RubyString').inspect)
+        emit('heap', J.heap_histogram.inspect)
         J.step(:in)      # must be a safe no-op
         J.continue       # must be a safe no-op
         emit('survived', true)
@@ -577,6 +614,7 @@ module DEBUGGER__
       assert_match(/OUT:add:nil/, out, out)
       assert_match(/OUT:remove:false/, out, out)
       assert_match(/OUT:instances:nil/, out, "count_instances must no-op to nil without the agent\n#{out}")
+      assert_match(/OUT:heap:nil/, out, "heap_histogram must no-op to nil without the agent\n#{out}")
       assert_match(/OUT:survived:true/, out, out)
       assert_match(/app-ran/, out, out)
     end

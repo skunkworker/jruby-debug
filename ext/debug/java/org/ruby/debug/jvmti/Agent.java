@@ -33,6 +33,7 @@ public final class Agent {
     private static native void    nEnableStep(int mode);
     private static native void    nDisableStep();
     private static native long    nCountInstances(String className);
+    private static native String  nHeapHistogram(int topN);
 
     private static volatile boolean linked = false;
 
@@ -142,6 +143,20 @@ public final class Agent {
             return nCountInstances(className);
         } catch (UnsatisfiedLinkError e) {
             return -1;
+        }
+    }
+
+    /**
+     * Heap class histogram: the {@code topN} classes with the most live
+     * instances, as "count\tbytes\tLsignature;" lines. Returns null if the agent
+     * isn't available.
+     */
+    public static String heapHistogram(int topN) {
+        if (!isAvailable()) return null;
+        try {
+            return nHeapHistogram(topN);
+        } catch (UnsatisfiedLinkError e) {
+            return null;
         }
     }
 }

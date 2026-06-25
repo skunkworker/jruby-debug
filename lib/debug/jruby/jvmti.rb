@@ -104,6 +104,42 @@ module DEBUGGER__
         n && n >= 0 ? n : nil
       end
 
+      # Java-awareness: a live-heap class histogram. Returns up to `top` entries
+      # as [class_name, count, bytes], most instances first, or nil if the agent
+      # isn't available. Like count_instances, this is an ObjectSpace-style query
+      # JRuby otherwise can't answer.
+      def heap_histogram(top = 25)
+        return nil unless available?
+        raw = agent.heapHistogram(Integer(top))
+        return nil unless raw
+        raw.each_line.map do |line|
+          count, bytes, sig = line.chomp.split("\t", 3)
+          next unless sig
+          [pretty_class_name(sig), count.to_i, bytes.to_i]
+        end.compact
+      end
+
+      # "Lorg/jruby/RubyString;" -> "org.jruby.RubyString"; "[I" -> "int[]" etc.
+      def pretty_class_name(sig)
+        depth = 0
+        depth += 1 while sig[depth] == '['
+        base = sig[depth..]
+        name =
+          case base[0]
+          when 'L' then base[1..-2].tr('/', '.')
+          when 'Z' then 'boolean'
+          when 'B' then 'byte'
+          when 'C' then 'char'
+          when 'S' then 'short'
+          when 'I' then 'int'
+          when 'J' then 'long'
+          when 'F' then 'float'
+          when 'D' then 'double'
+          else base
+          end
+        name + ('[]' * depth)
+      end
+
       # Register the block invoked at every stop with a Stop (see below). The
       # block runs on the stopped user thread; calling step/continue from it
       # controls what happens when it returns.

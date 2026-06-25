@@ -234,32 +234,44 @@ that frame is JRuby-compiled). The only residual gap is the stepping caveat unde
 "Known shortcomings": stepping within the `binding.break` method itself shows no
 locals for that frame.
 
-### Java-awareness: heap instance count
+### Java-awareness: live-heap queries
 
 The JVMTI tier can answer questions the CRuby debugger categorically can't — it
-sees the JVM. The first such feature is a **live instance count read straight from
-the heap**, which matters on JRuby specifically because **`ObjectSpace` is disabled
-by default** there (the gem already guards `ObjectSpace.each_object`), so
-`ObjectSpace`-style "how many of these are alive?" is otherwise unavailable.
+sees the JVM. These matter on JRuby specifically because **`ObjectSpace` is
+disabled by default** there (the gem already guards `ObjectSpace.each_object`), so
+`ObjectSpace`-style "what's alive?" questions are otherwise unanswerable. Two
+commands read straight from the live heap:
 
 ```console
-(rdbg) info instances org.jruby.RubyString
+(rdbg) info instances org.jruby.RubyString    # count of one class
 23415 live instances of org.jruby.RubyString
-(rdbg) info instances com.example.MyJavaThing
-3 live instances of com.example.MyJavaThing
+(rdbg) info heap 5                             # top-N class histogram
+   INSTANCES           BYTES  CLASS
+      102793         2467032  java.lang.String
+       60040         2433024  java.lang.Object[]
+       47277         1512864  java.util.concurrent.ConcurrentHashMap$Node
+       43769         1400608  java.util.HashMap$Node
+       33789         2050728  int[]
 ```
 
-`info instances <FQN>` takes a **JVM** class name (dotted, fully-qualified). The
-agent finds the loaded class by signature and walks the heap with JVMTI
-`IterateThroughHeap` filtered to that class (capability `can_tag_objects`); the
-walk is bounded and synchronous — no events, no thread suspension. Because every
-Ruby object of a user class shares `org.jruby.RubyObject` (Ruby ivars aren't
-distinct JVM fields), this counts **JVM types** — JRuby core types
-(`org.jruby.RubyString`, `RubyArray`, `RubyHash`, …) and your own Java classes —
-not per-Ruby-class instances. An unloaded name reports cleanly; on a non-JVMTI
-engine the command says it's JRuby-only. Plumbing:
-`Agent.countInstances` → native `nCountInstances` → `DEBUGGER__::JVMTI.count_instances`
-→ `info instances` (`Session#show_jvmti_instances`).
+* **`info instances <FQN>`** finds the loaded class by signature and walks the
+  heap with JVMTI `IterateThroughHeap` *filtered to that class* (capability
+  `can_tag_objects`).
+* **`info heap [N]`** tags every loaded class, walks the *whole* heap once
+  bucketing objects by class tag, then reports the top N by instance count (with
+  total shallow bytes); class tags are cleared afterward. Array/primitive
+  signatures are prettified (`[I` → `int[]`).
+
+Both walks are bounded and synchronous — no events, no thread suspension — the
+lowest-risk slice of Java-awareness. They take **JVM** class names (dotted,
+fully-qualified): every Ruby object of a user class shares `org.jruby.RubyObject`
+(Ruby ivars aren't distinct JVM fields), so these count **JVM types** — JRuby core
+types (`org.jruby.RubyString`, `RubyArray`, …) and your own Java classes — not
+per-Ruby-class instances. On a non-JVMTI engine the commands say they're
+JRuby-only. Plumbing: native `nCountInstances` / `nHeapHistogram` →
+`Agent.countInstances` / `Agent.heapHistogram` → `DEBUGGER__::JVMTI.count_instances`
+/ `heap_histogram` → `info instances` / `info heap`
+(`Session#show_jvmti_instances` / `#show_jvmti_heap`).
 
 ## Platform support
 
@@ -323,12 +335,13 @@ multiple/removed breakpoints, `Frame#binding` eval), **console integration**
 **`binding.break`** (stop with locals/`info locals`/backtrace params, `do:`
 command, re-firing in a loop, and `up_level`), backtrace parameter values
 (including an omitted optional keyword being dropped, not shown as the
-`UndefinedValue` sentinel), the **heap instance count** (`count_instances` via the
-control channel and `info instances` through the console), and negative cases
-(agent-absent graceful degradation — including `count_instances` → nil, unknown
-breakpoint id, dead-line breakpoint, interpreted-line reported unbound, contained
-handler exception, line validation). It self-builds the agent and omits when
-JRuby/JDK headers/compiler are unavailable.
+`UndefinedValue` sentinel), the **live-heap queries** (`count_instances` /
+`heap_histogram` via the control channel and `info instances` / `info heap`
+through the console), and negative cases (agent-absent graceful degradation —
+including `count_instances` / `heap_histogram` → nil, unknown breakpoint id,
+dead-line breakpoint, interpreted-line reported unbound, contained handler
+exception, line validation). It self-builds the agent and omits when JRuby/JDK
+headers/compiler are unavailable.
 
 `test/jruby/jvmti_dap_test.rb` and `test/jruby/jvmti_cdp_test.rb` drive the JVMTI
 tier through the **DAP** and **CDP** front-ends respectively: each launches a

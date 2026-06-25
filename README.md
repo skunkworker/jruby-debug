@@ -49,27 +49,41 @@ gem "debug", ">= 1.0.0"
 
 `debug.rb` targets CRuby and relies on a C extension and MRI-only internals. A
 **JRuby** port (developed and tested against **jruby-10.0.6.0**, which is Ruby 3.4
-compatible) makes the gem load and provides most of the debugger. See
-[`JRUBY.md`](JRUBY.md) for details and build instructions.
+compatible) makes the gem load and debug on JRuby. See [`JRUBY.md`](JRUBY.md) for
+the full design, build instructions, and the precise limitations.
 
-JRuby emits line/step events only with the `--debug` flag, so run the debuggee
-with it:
+There are **two tiers**, and `rdbg` picks the best one automatically:
 
-```console
-$ jruby --debug -Ipath/to/debug/lib -rdebug/session your_script.rb
-```
+* **JVMTI tier (preferred, zero-config).** `rdbg your_script.rb` builds and loads
+  a small native JVMTI agent on the fly (needs a C++ compiler + a JDK; prebuilt
+  binaries are shipped for some platforms). It needs **no `--debug`**, gives
+  **per-frame locals for outer frames too**, and adds capabilities CRuby's
+  debugger can't have (see "Java-awareness" below). DAP (VS Code) and CDP (Chrome
+  DevTools) work on this tier.
+* **TracePoint tier (portable fallback).** With no agent (no toolchain/JDK), `rdbg`
+  falls back to a pure-Ruby tier that uses a global `:line` TracePoint, which JRuby
+  only feeds with the `--debug` flag (`rdbg` adds it automatically):
+
+  ```console
+  $ jruby -S rdbg your_script.rb                 # JVMTI tier (auto)
+  $ jruby --debug -Ipath/to/debug/lib -rdebug/session your_script.rb  # TracePoint tier
+  ```
 
 ## What works on JRuby
 
-| Capability | Status |
-| ---------- | ------ |
-| Loading the gem; `binding.break` / `debugger`; debug console (REPL) | ✅ |
-| Stepping: `step` / `next` / `finish` / `continue` | ✅ |
-| Line breakpoints `break file:line` (stop, source, navigation) | ✅ |
-| Backtrace `backtrace`, `frame`, `up` / `down`, source `list` | ✅ |
-| Local variable inspection / `eval` / `p` / `pp` at the **stopped** frame | ✅ |
-| Method / `catch` / `watch` breakpoints | ✅ |
-| Remote debugging (UDS/TCP), DAP (VSCode), CDP (Chrome DevTools) | ✅ |
+| Capability | TracePoint tier | JVMTI tier |
+| ---------- | :-------------: | :--------: |
+| Loading the gem; `binding.break` / `debugger`; debug console (REPL) | ✅ | ✅ |
+| Stepping: `step` / `next` / `finish` / `continue` | ✅ | ✅ |
+| Line breakpoints `break file:line` (stop, source, navigation) | ✅ | ✅ |
+| Backtrace `backtrace`, `frame`, `up` / `down`, source `list` | ✅ | ✅ |
+| Local inspection / `eval` / `p` / `pp` at the **stopped** frame | ✅ | ✅ |
+| Method / `catch` / `watch` breakpoints | ✅ | ✅ |
+| Remote debugging (UDS/TCP), DAP (VS Code), CDP (Chrome DevTools) | ✅ | ✅ |
+| Runs **without `--debug`** | — | ✅ |
+| **Outer-frame** locals (`frame N; p local`) and `binding.break` agent-native | — | ✅ |
+| Backtrace parameter values `Klass#meth(arg=val)` | — | ✅ |
+| **Java-awareness:** `info instances` / `info heap` (see below) | — | ✅ |
 
 For example, `binding.break` stops and lets you inspect the current frame:
 
@@ -88,7 +102,7 @@ charge(100, 3)
 ```
 
 ```console
-$ jruby --debug -Ipath/to/debug/lib charge.rb
+$ jruby -S rdbg charge.rb     # JVMTI tier; on the TracePoint tier add --debug
 (rdbg) p amount    # => 100
 (rdbg) p rate      # => 3
 (rdbg) p total     # => 300
@@ -96,29 +110,56 @@ $ jruby --debug -Ipath/to/debug/lib charge.rb
 (rdbg) continue
 ```
 
+### Java-awareness (JVMTI tier)
+
+Because the JVMTI tier sees the JVM, it answers questions the CRuby debugger
+can't — and that JRuby otherwise can't either, since it disables `ObjectSpace` by
+default. Live-heap queries read straight from the JVM heap:
+
+```console
+(rdbg) info instances org.jruby.RubyString   # live count of a JVM class
+23415 live instances of org.jruby.RubyString
+(rdbg) info heap 5                            # top-N classes by live instances
+   INSTANCES           BYTES  CLASS
+      102793         2467032  java.lang.String
+       60040         2433024  java.lang.Object[]
+       47277         1512864  java.util.concurrent.ConcurrentHashMap$Node
+       ...
+```
+
+These take **JVM** class names (every Ruby object of a user class shares
+`org.jruby.RubyObject`, so they count JVM types — JRuby core types and your own
+Java classes — not per-Ruby-class instances). More Java-awareness features are on
+the roadmap ([`docs/jruby-next-steps.md`](docs/jruby-next-steps.md)).
+
+> **Platform support:** the JVMTI tier is currently developed and tested on
+> **macOS (arm64)** only; Linux is exercised on CI but not yet hand-verified, and
+> Windows is untried. The TracePoint tier is engine-portable. See
+> [`JRUBY.md`](JRUBY.md#platform-support).
+
 ## What doesn't work (limitations)
 
-* **`--debug` is required.** Without it JRuby does not emit line/step events, so
-  breakpoints and stepping won't fire.
-* **No per-frame bindings for arbitrary frames.** CRuby uses `rb_debug_inspector`
-  to build a `Binding` for *every* stack frame; JRuby has no equivalent. The
-  debugger attaches a real binding only to the **stopped (top) frame** (via
-  `binding.break` or while stepping). Outer frames are fully navigable (`backtrace`,
-  `frame`, source listing) but inspecting their locals is not supported, and local
-  inspection for a plain `break file:line` breakpoint is limited:
-
-  ```console
-  (rdbg) backtrace   # works: lists inner/outer/<main> frames
-  (rdbg) frame 1     # works: moves to the caller frame
-  (rdbg) p local_in_caller   # not available on JRuby (no outer-frame binding)
-  ```
-
+* **TracePoint tier needs `--debug`.** Without it (and without the JVMTI agent)
+  JRuby emits no line/step events, so breakpoints and stepping won't fire. The
+  JVMTI tier removes this requirement.
+* **No per-frame bindings for arbitrary frames (TracePoint tier).** CRuby uses
+  `rb_debug_inspector` to build a `Binding` for *every* stack frame; JRuby has no
+  equivalent. On the TracePoint tier the debugger attaches a real binding only to
+  the **stopped (top) frame**, so outer frames are navigable (`backtrace`,
+  `frame`, source) but their locals aren't inspectable. **The JVMTI tier lifts
+  this** — it reads every frame's locals from the JVM, so `frame N; p local` works
+  for outer frames too.
 * **No `RubyVM::InstructionSequence`.** Line breakpoints use a global `:line`
   TracePoint matching `(path, line)` (with a "nearest executable line" window)
-  instead of an iseq-targeted one. Method-argument values on the backtrace and
-  other iseq-based features are unavailable.
-* **Not supported:** object-allocation tracing (`info -d` / `keep_alloc_site`),
-  record & replay (`record` / step-back), and Ractor debugging.
+  instead of an iseq-targeted one. (The JVMTI tier instead binds breakpoints in
+  JVM bytecode and derives parameter values from the JVM, so backtraces show
+  `Klass#meth(arg=val)`.)
+* **JVMTI-tier caveats:** breakpoints in *interpreted* code (small/`require`d-file
+  methods JRuby never compiles) can't bind; block-line breakpoints are imprecise;
+  `eval`-ing an assignment to a local doesn't write back; no stop-the-world. See
+  [`JRUBY.md`](JRUBY.md#known-shortcomings-jvmti-tier).
+* **Not supported (either tier):** object-allocation tracing (`info -d` /
+  `keep_alloc_site`), record & replay (`record` / step-back), and Ractor debugging.
 
 # HOW TO USE
 
@@ -775,6 +816,10 @@ The `<…>` notation means the argument.
   * Show all threads (same as `th[read]`).
 * `i[nfo] b or breakpoints or w or watchpoints`
   * Show all breakpoints and watchpoints.
+* `i[nfo] instances <JVM class name>` (JRuby JVMTI tier only)
+  * Show the live instance count of a JVM class read from the heap, e.g. `info instances org.jruby.RubyString`. Useful on JRuby, where `ObjectSpace` is disabled by default. See the [JRuby support](#jruby-support) section.
+* `i[nfo] heap [<N>]` (JRuby JVMTI tier only)
+  * Show the top `<N>` (default 25) live-heap classes by instance count and total bytes.
 * `i[nfo] ... /regexp/`
   * Filter the output with `/regexp/`.
 * `o[utline]` or `ls`

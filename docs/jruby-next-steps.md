@@ -19,9 +19,9 @@ Two JRuby tiers exist:
 Done so far: milestones M1–M6.6, plus DAP/VS Code. Of the backlog below,
 **items 1, 2, 4, 5, and 7 are done** (`binding.break` on the JVMTI tier, backtrace
 param polish, per-OS/arch prebuilt agents, CDP / Chrome DevTools, CI hardening),
-and **6 (Java-awareness) is in progress** — its first feature, a heap instance
-count (`info instances`), has landed. **Remaining: 3 (stop-the-world, on hold) and
-the rest of 6.**
+and **6 (Java-awareness) is in progress** — its live-heap queries (`info
+instances` and `info heap`) have landed. **Remaining: 3 (stop-the-world, on hold)
+and the rest of 6** (reference analysis, field watchpoints, unified stepping).
 
 Known gaps carried in `JRUBY.md`: interpreted-line breakpoints, block-line
 breakpoints, write-back of `eval`'d locals, stop-the-world (M6.4, attempted +
@@ -109,15 +109,18 @@ first JVMTI breakpoint instead.
 Capabilities the CRuby debugger categorically cannot have, sketched in the plan's
 Part B.
 
-**Done — heap instance count (instances-of).** `info instances <JVM FQN>` reports
-a live instance count read straight from the heap via JVMTI `IterateThroughHeap`
-(agent `nCountInstances` → `Agent.countInstances` → `JVMTI.count_instances` →
-`Session#show_jvmti_instances`). This matters on JRuby specifically because
-`ObjectSpace` is disabled by default, so the count is otherwise unavailable. It
-counts **JVM types** (every Ruby object of a user class shares
-`org.jruby.RubyObject`, since Ruby ivars aren't distinct JVM fields), so it's for
-JRuby core types and your own Java classes, not per-Ruby-class instances.
-Bounded/synchronous — no events or thread suspension, the lowest-risk slice.
+**Done — live-heap queries (instances-of + class histogram).**
+`info instances <JVM FQN>` reports a live instance count, and `info heap [N]`
+reports the top-N classes by live instance count (and total shallow bytes), both
+read straight from the heap via JVMTI `IterateThroughHeap` (agent
+`nCountInstances` / `nHeapHistogram` → `Agent.*` → `JVMTI.count_instances` /
+`heap_histogram` → `Session#show_jvmti_instances` / `#show_jvmti_heap`). These
+matter on JRuby specifically because `ObjectSpace` is disabled by default, so the
+counts are otherwise unavailable. They count **JVM types** (every Ruby object of a
+user class shares `org.jruby.RubyObject`, since Ruby ivars aren't distinct JVM
+fields), so they're for JRuby core types and your own Java classes, not
+per-Ruby-class instances. Both are bounded/synchronous — no events or thread
+suspension, the lowest-risk slice.
 
 **Remaining ideas, roughly by effort:**
 - **Field watchpoints** via JVMTI `SetFieldModificationWatch`. Note the caveat

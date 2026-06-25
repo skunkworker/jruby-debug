@@ -454,6 +454,85 @@ static jlong JNICALL n_countInstances(JNIEnv *jni, jclass cls, jstring jname) {
     return count;
 }
 
+/* Per-class tallies for the histogram, indexed by class tag (1..nclasses). */
+typedef struct { jlong *counts; jlong *bytes; jlong max_tag; } histo_t;
+
+static jint JNICALL histo_heap_cb(jlong class_tag, jlong size, jlong *tag_ptr,
+                                  jint length, void *user_data) {
+    histo_t *h = (histo_t *)user_data;
+    if (class_tag >= 1 && class_tag <= h->max_tag) {
+        h->counts[class_tag]++;
+        h->bytes[class_tag] += size;
+    }
+    return JVMTI_VISIT_OBJECTS;
+}
+
+/* Heap class histogram: the `topN` classes with the most live instances, as a
+ * newline-separated string of "count\tbytes\tLsignature;" lines (Ruby prettifies
+ * the signature and formats columns). Tags every loaded class to bucket objects
+ * by class during one IterateThroughHeap, then clears the tags. Returns NULL on
+ * failure. Bounded + synchronous, like countInstances. */
+static jstring JNICALL n_heapHistogram(JNIEnv *jni, jclass cls, jint topN) {
+    if (!g_jvmti) return NULL;
+    if (topN <= 0) topN = 25;
+
+    jint nclasses = 0; jclass *classes = NULL;
+    if (g_jvmti->GetLoadedClasses(&nclasses, &classes) != JVMTI_ERROR_NONE || nclasses <= 0)
+        return NULL;
+
+    /* Tag classes 1..nclasses so the heap callback can bucket by class_tag. */
+    for (jint i = 0; i < nclasses; i++) g_jvmti->SetTag(classes[i], (jlong)(i + 1));
+
+    histo_t h;
+    h.max_tag = nclasses;
+    h.counts = (jlong *)calloc((size_t)nclasses + 1, sizeof(jlong));
+    h.bytes  = (jlong *)calloc((size_t)nclasses + 1, sizeof(jlong));
+    if (!h.counts || !h.bytes) {
+        free(h.counts); free(h.bytes);
+        for (jint i = 0; i < nclasses; i++) g_jvmti->SetTag(classes[i], 0);
+        g_jvmti->Deallocate((unsigned char *)classes);
+        return NULL;
+    }
+
+    jvmtiHeapCallbacks hcbs; memset(&hcbs, 0, sizeof(hcbs));
+    hcbs.heap_iteration_callback = histo_heap_cb;
+    g_jvmti->IterateThroughHeap(0, NULL, &hcbs, &h);
+
+    /* Clear the class tags we set (don't leave the heap tagged). */
+    for (jint i = 0; i < nclasses; i++) g_jvmti->SetTag(classes[i], 0);
+
+    /* Partial selection of the topN tags by instance count. */
+    if (topN > nclasses) topN = nclasses;
+    const size_t cap = 512 * (size_t)topN + 1;
+    char *out = (char *)malloc(cap);
+    size_t off = 0;
+    if (out) out[0] = 0;
+    char *picked = (char *)calloc((size_t)nclasses + 1, 1); /* tag already emitted */
+    for (jint k = 0; k < topN && out && picked; k++) {
+        jlong best = 0, best_tag = 0;
+        for (jint t = 1; t <= nclasses; t++) {
+            if (!picked[t] && h.counts[t] > best) { best = h.counts[t]; best_tag = t; }
+        }
+        if (best_tag == 0) break;            /* no more non-empty classes */
+        picked[best_tag] = 1;
+        char *csig = NULL;
+        if (g_jvmti->GetClassSignature(classes[best_tag - 1], &csig, NULL) == JVMTI_ERROR_NONE && csig) {
+            size_t rem = cap - off;
+            int w = snprintf(out + off, rem, "%ld\t%ld\t%s\n",
+                             (long)h.counts[best_tag], (long)h.bytes[best_tag], csig);
+            g_jvmti->Deallocate((unsigned char *)csig);
+            if (w < 0 || (size_t)w >= rem) break;  /* truncated/error: stop cleanly */
+            off += (size_t)w;
+        }
+    }
+
+    free(picked); free(h.counts); free(h.bytes);
+    g_jvmti->Deallocate((unsigned char *)classes);
+    jstring res = out ? jni->NewStringUTF(out) : NULL;
+    free(out);
+    return res;
+}
+
 /* Register the natives of org.ruby.debug.jvmti.Agent when that class prepares.
  * (Done lazily here because the class isn't loaded at Agent_OnLoad time.) */
 static int g_natives_registered = 0;
@@ -472,8 +551,9 @@ static void try_register_natives(jvmtiEnv *jvmti, JNIEnv *jni, jclass klass) {
             {(char*)"nEnableStep",          (char*)"(I)V",                  (void*)n_enableStep},
             {(char*)"nDisableStep",         (char*)"()V",                   (void*)n_disableStep},
             {(char*)"nCountInstances",      (char*)"(Ljava/lang/String;)J", (void*)n_countInstances},
+            {(char*)"nHeapHistogram",       (char*)"(I)Ljava/lang/String;", (void*)n_heapHistogram},
         };
-        if (jni->RegisterNatives(klass, methods, 9) == 0) g_natives_registered = 1;
+        if (jni->RegisterNatives(klass, methods, 10) == 0) g_natives_registered = 1;
         clear_ex(jni);
     }
     jvmti->Deallocate((unsigned char *)sig);

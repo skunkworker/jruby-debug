@@ -840,10 +840,14 @@ module DEBUGGER__
           info_subcommands_abbrev = AbbrevCommand.new(info_subcommands)
         end
 
-        # JRuby JVMTI Java-awareness. Matched on the exact word before abbrev
-        # resolution so it doesn't make `info i` ambiguous with ivars.
+        # JRuby JVMTI Java-awareness (`info instances` / `info heap`). Matched on
+        # the exact word before abbrev resolution so they stay out of the abbrev
+        # set -- otherwise `info i` would be ambiguous with ivars.
         if sub == 'instances'
           show_jvmti_instances opt
+          next :retry
+        elsif sub == 'heap'
+          show_jvmti_heap opt
           next :retry
         end
 
@@ -1645,6 +1649,26 @@ module DEBUGGER__
         @ui.puts "#{n} live instance#{'s' unless n == 1} of #{class_name}"
       else
         @ui.puts "no loaded JVM class named #{class_name} (give a fully-qualified name like org.jruby.RubyString)"
+      end
+    end
+
+    # `info heap [N]` -- top-N live-heap classes by instance count, via the JVMTI
+    # agent (JRuby-only Java-awareness). Like `info instances`, this works where
+    # JRuby's disabled ObjectSpace can't. Counts JVM types (see #show_jvmti_instances).
+    def show_jvmti_heap arg
+      unless defined?(DEBUGGER__::JRUBY_JVMTI_TIER) && DEBUGGER__::JRUBY_JVMTI_TIER
+        @ui.puts "info heap is only available on the JRuby JVMTI tier."
+        return
+      end
+      top = (arg && arg[/\d+/]) ? arg[/\d+/].to_i : 25
+      rows = DEBUGGER__::JVMTI.heap_histogram(top)
+      if rows.nil? || rows.empty?
+        @ui.puts "no heap histogram available"
+        return
+      end
+      @ui.puts format("%12s  %14s  %s", 'INSTANCES', 'BYTES', 'CLASS')
+      rows.each do |name, count, bytes|
+        @ui.puts format("%12d  %14d  %s", count, bytes, name)
       end
     end
 
