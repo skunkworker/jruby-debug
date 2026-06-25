@@ -840,6 +840,13 @@ module DEBUGGER__
           info_subcommands_abbrev = AbbrevCommand.new(info_subcommands)
         end
 
+        # JRuby JVMTI Java-awareness. Matched on the exact word before abbrev
+        # resolution so it doesn't make `info i` ambiguous with ivars.
+        if sub == 'instances'
+          show_jvmti_instances opt
+          next :retry
+        end
+
         if sub
           sub = info_subcommands_abbrev.search sub, :unknown do |candidates|
             # note: unreached now
@@ -1617,6 +1624,28 @@ module DEBUGGER__
     def managed_thread_clients
       thcs, _unmanaged_ths = update_thread_list
       thcs
+    end
+
+    # `info instances <JVM class FQN>` -- live instance count read from the heap
+    # via the JVMTI agent (JRuby-only Java-awareness). JRuby disables ObjectSpace,
+    # so this is the only way to answer "how many of these are alive". Names are
+    # JVM classes (e.g. `org.jruby.RubyString`); Ruby objects of a user class all
+    # share `org.jruby.RubyObject`, so this counts JVM types, not Ruby classes.
+    def show_jvmti_instances class_name
+      unless defined?(DEBUGGER__::JRUBY_JVMTI_TIER) && DEBUGGER__::JRUBY_JVMTI_TIER
+        @ui.puts "info instances is only available on the JRuby JVMTI tier."
+        return
+      end
+      if class_name.nil? || class_name.empty?
+        @ui.puts "usage: info instances <JVM class name>, e.g. `info instances org.jruby.RubyString`"
+        return
+      end
+      n = DEBUGGER__::JVMTI.count_instances(class_name)
+      if n
+        @ui.puts "#{n} live instance#{'s' unless n == 1} of #{class_name}"
+      else
+        @ui.puts "no loaded JVM class named #{class_name} (give a fully-qualified name like org.jruby.RubyString)"
+      end
     end
 
     def switch_thread n

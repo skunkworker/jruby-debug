@@ -93,6 +93,17 @@ module DEBUGGER__
         agent.stopStepping if available?
       end
 
+      # Java-awareness: live instance count of a JVM class by dotted name (e.g.
+      # "org.jruby.RubyString"), read straight from the heap. JRuby disables
+      # ObjectSpace by default, so this is the only way the debugger can answer
+      # "how many of these are alive". Returns an Integer, or nil if the agent
+      # isn't available or no class with that name is loaded.
+      def count_instances(class_name)
+        return nil unless available?
+        n = agent.countInstances(class_name.to_s)
+        n && n >= 0 ? n : nil
+      end
+
       # Register the block invoked at every stop with a Stop (see below). The
       # block runs on the stopped user thread; calling step/continue from it
       # controls what happens when it returns.

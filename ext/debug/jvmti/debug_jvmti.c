@@ -404,6 +404,56 @@ static void JNICALL n_disableStep(JNIEnv *jni, jclass cls) {
         g_jvmti->SetEventNotificationMode(JVMTI_DISABLE, JVMTI_EVENT_SINGLE_STEP, thread);
 }
 
+/* ---- heap query (Java-awareness) ------------------------------------------
+ * Count live instances of a JVM class by walking the heap. This is a capability
+ * JRuby otherwise denies the debugger: ObjectSpace is disabled by default, so
+ * `ObjectSpace.each_object` / instance counts don't work -- but JVMTI sees every
+ * live object. Bounded, synchronous, no events/threads suspended. */
+static jint JNICALL count_heap_cb(jlong class_tag, jlong size, jlong *tag_ptr,
+                                  jint length, void *user_data) {
+    (*(jlong *)user_data)++;
+    return JVMTI_VISIT_OBJECTS;
+}
+
+/* Live instance count of the loaded class named `jname` (dotted FQN, e.g.
+ * "org.jruby.RubyString"); the klass filter restricts the walk to exact
+ * instances of that class. Returns the count, or -1 if no such class is loaded. */
+static jlong JNICALL n_countInstances(JNIEnv *jni, jclass cls, jstring jname) {
+    if (!g_jvmti || !jname) return -1;
+    const char *name = jni->GetStringUTFChars(jname, NULL);
+    if (!name) return -1;
+
+    /* Dotted FQN -> JVM type signature "Lpkg/Class;". */
+    char sig[1024];
+    size_t n = strlen(name);
+    if (n == 0 || n + 3 >= sizeof(sig)) { jni->ReleaseStringUTFChars(jname, name); return -1; }
+    sig[0] = 'L';
+    for (size_t i = 0; i < n; i++) sig[i + 1] = (name[i] == '.') ? '/' : name[i];
+    sig[n + 1] = ';'; sig[n + 2] = 0;
+    jni->ReleaseStringUTFChars(jname, name);
+
+    /* Find the already-loaded class with that signature (no force-load). */
+    jint ccount = 0; jclass *classes = NULL;
+    if (g_jvmti->GetLoadedClasses(&ccount, &classes) != JVMTI_ERROR_NONE) return -1;
+    jclass target = NULL;
+    for (jint i = 0; i < ccount && !target; i++) {
+        char *csig = NULL;
+        if (g_jvmti->GetClassSignature(classes[i], &csig, NULL) == JVMTI_ERROR_NONE && csig) {
+            if (strcmp(csig, sig) == 0) target = classes[i];
+            g_jvmti->Deallocate((unsigned char *)csig);
+        }
+    }
+    if (!target) { g_jvmti->Deallocate((unsigned char *)classes); return -1; }
+
+    jlong count = 0;
+    jvmtiHeapCallbacks hcbs; memset(&hcbs, 0, sizeof(hcbs));
+    hcbs.heap_iteration_callback = count_heap_cb;
+    g_jvmti->IterateThroughHeap(0, target, &hcbs, &count);  /* target still valid */
+    g_jvmti->Deallocate((unsigned char *)classes);
+    DBG("[jvmti] countInstances %s -> %ld\n", sig, (long)count);
+    return count;
+}
+
 /* Register the natives of org.ruby.debug.jvmti.Agent when that class prepares.
  * (Done lazily here because the class isn't loaded at Agent_OnLoad time.) */
 static int g_natives_registered = 0;
@@ -421,8 +471,9 @@ static void try_register_natives(jvmtiEnv *jvmti, JNIEnv *jni, jclass klass) {
             {(char*)"nSetSkipPrefix",       (char*)"(Ljava/lang/String;)V", (void*)n_setSkipPrefix},
             {(char*)"nEnableStep",          (char*)"(I)V",                  (void*)n_enableStep},
             {(char*)"nDisableStep",         (char*)"()V",                   (void*)n_disableStep},
+            {(char*)"nCountInstances",      (char*)"(Ljava/lang/String;)J", (void*)n_countInstances},
         };
-        if (jni->RegisterNatives(klass, methods, 8) == 0) g_natives_registered = 1;
+        if (jni->RegisterNatives(klass, methods, 9) == 0) g_natives_registered = 1;
         clear_ex(jni);
     }
     jvmti->Deallocate((unsigned char *)sig);
@@ -465,6 +516,7 @@ Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
     caps.can_get_source_file_name        = 1;
     caps.can_generate_single_step_events = 1;
     caps.can_access_local_variables      = 1;
+    caps.can_tag_objects                 = 1;  /* IterateThroughHeap (instance count) */
     check(g_jvmti->AddCapabilities(&caps), "AddCapabilities");
 
     jvmtiEventCallbacks cbs; memset(&cbs, 0, sizeof(cbs));

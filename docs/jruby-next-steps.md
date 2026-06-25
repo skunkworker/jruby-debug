@@ -18,8 +18,10 @@ Two JRuby tiers exist:
 
 Done so far: milestones M1–M6.6, plus DAP/VS Code. Of the backlog below,
 **items 1, 2, 4, 5, and 7 are done** (`binding.break` on the JVMTI tier, backtrace
-param polish, per-OS/arch prebuilt agents, CDP / Chrome DevTools, CI hardening).
-**Remaining: 3 (stop-the-world, on hold) and 6 (Java-awareness).**
+param polish, per-OS/arch prebuilt agents, CDP / Chrome DevTools, CI hardening),
+and **6 (Java-awareness) is in progress** — its first feature, a heap instance
+count (`info instances`), has landed. **Remaining: 3 (stop-the-world, on hold) and
+the rest of 6.**
 
 Known gaps carried in `JRUBY.md`: interpreted-line breakpoints, block-line
 breakpoints, write-back of `eval`'d locals, stop-the-world (M6.4, attempted +
@@ -103,16 +105,32 @@ difference from CRuby: `rdbg -O` does **not** stop at program entry on the JVMTI
 tier (no `--debug` TracePoint to land the initial stop) — the program runs to the
 first JVMTI breakpoint instead.
 
-### 6. Java-awareness features (the differentiators)
+### 6. Java-awareness features (the differentiators) — **in progress**
 Capabilities the CRuby debugger categorically cannot have, sketched in the plan's
-Part B:
-- **Field watchpoints** via JVMTI `SetFieldModificationWatch` — a real `watch`
-  with no polling.
-- **Heap / reference analysis**: retained size, GC-root chains
-  (`whoreferences`), instances-of.
-- **Ruby↔Java unified stepping** and Java exception breakpoints.
-These are exploratory and would distinguish the JRuby debugger rather than just
-match CRuby.
+Part B.
+
+**Done — heap instance count (instances-of).** `info instances <JVM FQN>` reports
+a live instance count read straight from the heap via JVMTI `IterateThroughHeap`
+(agent `nCountInstances` → `Agent.countInstances` → `JVMTI.count_instances` →
+`Session#show_jvmti_instances`). This matters on JRuby specifically because
+`ObjectSpace` is disabled by default, so the count is otherwise unavailable. It
+counts **JVM types** (every Ruby object of a user class shares
+`org.jruby.RubyObject`, since Ruby ivars aren't distinct JVM fields), so it's for
+JRuby core types and your own Java classes, not per-Ruby-class instances.
+Bounded/synchronous — no events or thread suspension, the lowest-risk slice.
+
+**Remaining ideas, roughly by effort:**
+- **Field watchpoints** via JVMTI `SetFieldModificationWatch`. Note the caveat
+  found while doing the above: a Ruby `@ivar` is *not* a distinct JVM field
+  (JRuby stores ivars in a dynamic table / `var0..var9` slots), so this watches
+  **Java** fields cleanly but can't straightforwardly back a Ruby `watch @ivar`.
+- **Reference analysis**: GC-root chains / retained size (`whoreferences`) via
+  `FollowReferences` — more involved (reference graph walk + object→Ruby mapping).
+- **Ruby↔Java unified stepping** and **Java exception breakpoints** — the latter
+  is noisy/risky on JRuby (every Ruby `raise`, `break`, `next` is a Java exception
+  event), so it needs careful class-name filtering and perf care.
+
+Each new piece is macOS-tested only for now (see `JRUBY.md` "Platform support").
 
 ### 7. CI hardening — **done**
 `.github/workflows/jruby.yml` now runs three jobs: **test** (jruby-9.4/10.0/10.1 ×
@@ -129,10 +147,10 @@ path end-to-end). The smoke's shell asserts were validated locally against real
 
 Items 1, 2, 4, 5, and 7 are done — the tier now has `binding.break`, DAP, and CDP,
 ships prebuilt per-platform agents with a CI matrix, and is verified end-to-end.
-Two items remain. Hold **3 (stop-the-world)** until there's a concrete
-multi-threaded use case (deadlock risk is documented). **6 (Java-awareness:**
-field watchpoints, heap/reference analysis, Ruby↔Java unified stepping) is the
-long-term differentiator and the natural next focus — it adds capabilities the
-CRuby debugger categorically can't have, rather than matching parity. A self-
-contained first step there is **field watchpoints** via JVMTI
-`SetFieldModificationWatch` (a real `watch` with no polling).
+**6 (Java-awareness)** is now the active focus and its first feature — a heap
+instance count (`info instances`) — has landed; continue with the remaining
+Java-awareness ideas in that item (reference analysis is the next clear value
+step; field watchpoints are cleanest for Java fields, not Ruby ivars). Hold
+**3 (stop-the-world)** until there's a concrete multi-threaded use case (deadlock
+risk is documented). New Java-awareness work is macOS-tested only for now
+(`JRUBY.md` "Platform support").

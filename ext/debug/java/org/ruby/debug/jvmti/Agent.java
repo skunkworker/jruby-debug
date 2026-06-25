@@ -32,6 +32,7 @@ public final class Agent {
     private static native void    nSetSkipPrefix(String prefix);
     private static native void    nEnableStep(int mode);
     private static native void    nDisableStep();
+    private static native long    nCountInstances(String className);
 
     private static volatile boolean linked = false;
 
@@ -126,6 +127,21 @@ public final class Agent {
             nDisableStep();
         } catch (UnsatisfiedLinkError e) {
             // no-op
+        }
+    }
+
+    /**
+     * Live instance count of the loaded JVM class named {@code className} (dotted
+     * FQN, e.g. "org.jruby.RubyString"), by walking the heap via JVMTI -- a
+     * capability JRuby's disabled ObjectSpace otherwise denies. Returns -1 if the
+     * agent isn't available or no such class is loaded.
+     */
+    public static long countInstances(String className) {
+        if (!isAvailable()) return -1;
+        try {
+            return nCountInstances(className);
+        } catch (UnsatisfiedLinkError e) {
+            return -1;
         }
     }
 }

@@ -274,6 +274,19 @@ module DEBUGGER__
       assert_match(/OUT:stop:4 main/, out, out)
       assert_match(/OUT:stop:5 main/, out, "step :over should stay in main\n#{out}")
     end
+
+    # Java-awareness (#6): live instance count read from the heap via JVMTI --
+    # a capability JRuby's disabled ObjectSpace can't provide. Counts a known set
+    # of strings, and reports nil for an unloaded class name.
+    def test_count_instances
+      out = run_jvmti("puts 'done'", <<~RUBY)
+        $keep = Array.new(2000) { |i| "jvmti_count_marker_\#{i}" }
+        emit('strings', (J.count_instances('org.jruby.RubyString') || 0) >= 2000)
+        emit('missing', J.count_instances('com.nonexistent.Nope').inspect)
+      RUBY
+      assert_match(/OUT:strings:true/, out, "should count >= 2000 live RubyStrings\n#{out}")
+      assert_match(/OUT:missing:nil/, out, "an unloaded class name yields nil\n#{out}")
+    end
   end
 
   # ---- Console integration (M6): b file:line -> real console -----------------
@@ -392,6 +405,30 @@ module DEBUGGER__
       refute_match(/UndefinedValue|kk\s*=/, out,
                    "the unpassed keyword's sentinel must be dropped, not inspected\n#{out}")
       assert_match(/R=1/, out, out)
+    end
+
+    # Java-awareness (#6): `info instances <JVM class>` reports a live heap count
+    # via JVMTI (JRuby disables ObjectSpace, so this is otherwise unavailable).
+    def test_console_info_instances
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        $keep = Array.new(2000) { |i| "info_instances_marker_\#{i}" }
+        def here
+          x = 1
+          binding.break
+          x
+        end
+        here
+        puts "DONE"
+      APP
+      out = run_console(app, ['info instances org.jruby.RubyString',
+                              'info instances com.nonexistent.Nope', 'c'])
+      assert_match(/\d+ live instances of org\.jruby\.RubyString/, out,
+                   "should report a live RubyString count\n#{out}")
+      assert_match(/no loaded JVM class named com\.nonexistent\.Nope/, out,
+                   "an unloaded class name should be reported\n#{out}")
+      assert_match(/DONE/, out, out)
     end
 
     # A method/loop app for conditional + oneshot breakpoints.
@@ -531,6 +568,7 @@ module DEBUGGER__
         emit('available', J.available?)
         emit('add', J.add_breakpoint($0, 1).inspect)
         emit('remove', J.remove_breakpoint(123))
+        emit('instances', J.count_instances('org.jruby.RubyString').inspect)
         J.step(:in)      # must be a safe no-op
         J.continue       # must be a safe no-op
         emit('survived', true)
@@ -538,6 +576,7 @@ module DEBUGGER__
       assert_match(/OUT:available:false/, out, out)
       assert_match(/OUT:add:nil/, out, out)
       assert_match(/OUT:remove:false/, out, out)
+      assert_match(/OUT:instances:nil/, out, "count_instances must no-op to nil without the agent\n#{out}")
       assert_match(/OUT:survived:true/, out, out)
       assert_match(/app-ran/, out, out)
     end
