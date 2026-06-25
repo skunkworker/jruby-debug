@@ -17,8 +17,9 @@ Two JRuby tiers exist:
   values, and **DAP / VS Code** — all without `--debug`.
 
 Done so far: M1–M6.3b, M6.5 (build-on-demand packaging), M6.6 (parity audit),
-plus follow-ups #1 (backtrace param values), #3 (DAP/VS Code), and #5 (CDP /
-Chrome DevTools).
+plus follow-ups #1 (`binding.break` on the JVMTI tier), #3 (DAP/VS Code), and #5
+(CDP / Chrome DevTools). (An earlier, separate #1 — backtrace param values — also
+landed.)
 
 Known gaps carried in `JRUBY.md`: interpreted-line breakpoints, block-line
 breakpoints, write-back of `eval`'d locals, stop-the-world (M6.4, attempted +
@@ -26,21 +27,29 @@ reverted), and console-native `binding.break` (#2, attempted + reverted).
 
 ## Backlog
 
-### 1. `binding.break` on the JVMTI tier (retry, carefully)
-**Status:** attempted and reverted (see `JRUBY.md` "Known shortcomings").
-Today it falls back to the oneshot + TracePoint path, which needs `--debug`.
-Two coupled problems sank the first attempt:
-- `Kernel#debugger`'s `caller_locations`-based call-site resolution lands inside
-  the debugger when methods are force-compiled, and the fix touches shared,
-  position-sensitive CRuby code in `session.rb` (broke CRuby prelude/subsession
-  tests twice).
-- A breakpoint added to the *currently executing* (already JIT-compiled) method
-  has no JVM local-variable table for its own frame.
-**Next:** find a JRuby-only call-site resolution that doesn't perturb the CRuby
-path (e.g. gate strictly on `JRUBY_JVMTI_TIER`, or resolve via the captured
-`Binding`'s `source_location` only when `up_level == 0`), and inject the stashed
-real binding for the top frame. Validate against the full `debugger_method_test`
-suite on CRuby before landing.
+### 1. `binding.break` on the JVMTI tier — **done**
+`binding.break` / `binding.b` / `debugger` now stop on the pure JVMTI tier (no
+`--debug`), with full locals/`eval`/`info locals`/backtrace params at the stop,
+plus `do:`/`pre:` commands, loop re-firing, and `up_level`. See `JRUBY.md`
+"binding.break on the JVMTI tier".
+
+The two problems that sank the first attempt were solved as the design suggested:
+- **Call-site resolution.** The JRuby path resolves the user frame with
+  `caller_locations(up_level + 1, 1)` and sets the oneshot on its next line,
+  rather than CRuby's trampoline-through-the-debugger's-own-line + frame-skip
+  (which can't bind — `session.rb` is interpreted). Gated on `JRUBY_JVMTI_TIER`,
+  and the CRuby statement is kept byte-for-byte on one line (it is
+  position-sensitive); `debugger_method_test` + the console suite stay green on
+  CRuby.
+- **LVT-less current frame.** The real caller binding stashed by `Kernel#debugger`
+  is injected for the top frame at the stop (`ThreadClient#suspend`), but only
+  when `up_level == 0` (otherwise it is the wrong frame; the ancestor's locals
+  then come from the agent).
+
+Residual gap (documented under `JRUBY.md` "Known shortcomings"): *stepping* within
+the `binding.break` method itself shows no locals for that frame, because the
+agent can't read the JVM local-variable table of a method that was already
+executing when the oneshot was added. The initial stop has full locals.
 
 ### 2. Backtrace parameter values — polish *(largely done in #1)*
 Method-level frames already show `Klass#meth(arg=val)`. Remaining: a value is
@@ -98,6 +107,9 @@ end-to-end, and confirm the DAP test runs on CI.
 
 ## Recommended order
 
-With **5 (CDP)** done, **1 (`binding.break`)** is the next high-value, contained
-item. Hold **3 (stop-the-world)** until there's a concrete multi-threaded use
-case (deadlock risk is documented). **6** is the long-term differentiator.
+With **5 (CDP)** and **1 (`binding.break`)** done, the remaining contained,
+shippable items are **4 (per-OS/arch prebuilt agents)** and **7 (CI hardening)** —
+both make the tier easier to *install and trust* rather than adding capability.
+Hold **3 (stop-the-world)** until there's a concrete multi-threaded use case
+(deadlock risk is documented). **6 (Java-awareness)** is the long-term
+differentiator.

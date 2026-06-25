@@ -323,7 +323,18 @@ module DEBUGGER__
         #   * `binding.break` stashes the caller's binding (Kernel#debugger);
         #   * otherwise the triggering TracePoint exposes the stopped frame's
         #     binding directly (normal breakpoints, stepping).
-        if cf.binding.nil?
+        if @jvmti_stop
+          # `binding.break` on the JVMTI tier: the oneshot lands in the
+          # currently-executing user method, whose JVM local-variable table the
+          # agent can't read, so the agent-built top-frame binding/locals are
+          # empty. Prefer the real binding stashed by Kernel#debugger so reads
+          # and `eval` work at the user's frame. (Plain `b file:line` stops set
+          # no stashed binding and keep the agent's per-frame locals.)
+          if (req = Thread.current[:__dbg_requested_binding])
+            cf.binding = req
+            cf._local_variables = req.local_variables.to_h{|n| [n, req.local_variable_get(n)]}
+          end
+        elsif cf.binding.nil?
           if (req = Thread.current[:__dbg_requested_binding])
             cf.binding = req
           elsif tp.respond_to?(:binding)

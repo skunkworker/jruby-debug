@@ -195,8 +195,33 @@ line) and the frame's locals come back from `Runtime.getProperties` over the
 One behavioural difference from CRuby: `rdbg -O` does **not** stop at program
 entry on the JVMTI tier (there is no `--debug` TracePoint to land the initial
 stop), so the program runs to the first JVMTI breakpoint instead of pausing at
-`<main>` first. The interpreted-line, stop-the-world, and console-only
-`binding.break` limitations above apply over CDP too.
+`<main>` first. The interpreted-line and stop-the-world limitations above apply
+over CDP too.
+
+### `binding.break` on the JVMTI tier
+
+`binding.break` / `binding.b` (and the `debugger` keyword) stop on the **pure
+JVMTI tier**, with no `--debug` and no manual `b file:line`. At the stop the
+frame's locals, `eval`/`p`, `info locals`, and backtrace parameter values all
+work, and `do:` / `pre:` commands and re-firing in a loop behave as on CRuby.
+
+How it differs from CRuby internally: CRuby sets the oneshot at `Kernel#debugger`'s
+*own* next line and frame-skips to the user frame at stop time. That trampoline
+can't bind on the JVMTI tier — the debugger's source file is interpreted — so the
+JRuby path instead resolves the real call site with `caller_locations(up_level +
+1, 1)` and sets the oneshot on the user frame's next line. Because that line is
+in the *currently-executing* method, whose JVM local-variable table the agent
+can't read, the real caller binding stashed by `Kernel#debugger` is injected for
+the top frame so reads/eval work there. Both changes are gated on
+`JRUBY_JVMTI_TIER`, so the position-sensitive CRuby path is byte-for-byte
+unchanged (the full `debugger_method_test` suite still passes on CRuby).
+
+`binding.break(up_level: N)` with `N > 0` targets an ancestor frame; the stashed
+binding (the `binding.break` site) is *not* injected then — it is the wrong
+frame — so the ancestor's locals come from the agent instead (which works when
+that frame is JRuby-compiled). The only residual gap is the stepping caveat under
+"Known shortcomings": stepping within the `binding.break` method itself shows no
+locals for that frame.
 
 ## Architecture
 
@@ -241,8 +266,10 @@ end-to-end console smoke tests (`binding.break`, stepping, eval, backtrace).
 `test/jruby/jvmti_test.rb` covers the JVMTI tier: the control channel
 (dynamic/pending breakpoints, locals, outer-frame locals, step into/over,
 multiple/removed breakpoints, `Frame#binding` eval), **console integration**
-(`b file:line` -> stop -> `bt`/`p`/`frame N; p <outer_local>`/`s`/`c`), and
-negative cases (agent-absent graceful degradation, unknown breakpoint id,
+(`b file:line` -> stop -> `bt`/`p`/`frame N; p <outer_local>`/`s`/`c`),
+**`binding.break`** (stop with locals/`info locals`/backtrace params, `do:`
+command, re-firing in a loop, and `up_level`), and negative cases (agent-absent
+graceful degradation, unknown breakpoint id,
 dead-line breakpoint, interpreted-line reported unbound, contained handler
 exception, line validation). It self-builds the agent and omits when JRuby/JDK
 headers/compiler are unavailable.
@@ -282,17 +309,13 @@ it. Keep them in mind before relying on the tier in a given scenario.
   don't).
 * **No stop-the-world.** Other threads keep running while one thread is stopped
   (see the M6.4 investigation below).
-* **`binding.break` is not agent-native.** It still relies on the oneshot +
-  TracePoint path, which needs `--debug`. Making it work on the pure JVMTI tier
-  ran into two coupled problems: `Kernel#debugger`'s `caller_locations`-based
-  call-site resolution lands inside the debugger when methods are force-compiled,
-  and a breakpoint added to the *currently executing* (already JIT-compiled)
-  method has no JVM local-variable table for its own frame. A clean fix touches
-  shared CRuby code (`session.rb`'s `debugger`) and proved too entangled to land
-  safely; use a regular `b file:line` on the JVMTI tier, or the `--debug`
-  TracePoint tier, for `binding.break`-style stops.
-* **Backtrace parameter values** (`Klass#meth(arg=val)`) are not shown — the
-  agent reports all locals of a frame but not which are parameters.
+* **`binding.break` stepping caveat.** `binding.break` / `binding.b` now stop on
+  the pure JVMTI tier (no `--debug`) — see "binding.break on the JVMTI tier"
+  below. One residual limitation: after the initial stop, *stepping* (`s`/`n`)
+  within that same `binding.break` method shows no locals for it, because the
+  agent can't read the JVM local-variable table of a method that was already
+  executing when the oneshot was added. The first stop has full locals (from the
+  injected real binding); stepping into a freshly-entered method restores them.
 
 ## M6.4 investigation: stop-the-world (attempted, reverted)
 

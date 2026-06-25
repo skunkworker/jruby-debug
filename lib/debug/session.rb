@@ -2685,8 +2685,11 @@ module Kernel
     # `binding.break` / `binding.b` invoke this with `self` set to the caller's
     # Binding. On engines without native per-frame bindings (JRuby) the oneshot
     # breakpoint fires inside this method, so capture the caller's binding here
-    # and hand it to the stop so locals/eval work at the user's frame.
-    if ::Binding === self
+    # and hand it to the stop so locals/eval work at the user's frame. Only when
+    # `up_level == 0`: with a non-zero up_level the stop targets an *ancestor*
+    # frame, so this (the binding.break site's) binding is the wrong frame and
+    # must not be injected -- that frame falls back to the agent's locals.
+    if ::Binding === self && up_level == 0
       ::Thread.current[:__dbg_requested_binding] = self
     end
 
@@ -2700,7 +2703,25 @@ module Kernel
         ::DEBUGGER__::SESSION.add_preset_commands cmds[0], commands, kick: false, continue: false
       end
     else
-      loc = caller_locations(up_level, 1).first; ::DEBUGGER__.add_line_breakpoint loc.path, loc.lineno + 1, oneshot: true, command: cmds
+      # The CRuby path below is position-sensitive: `loc = caller_locations(...)`
+      # and `add_line_breakpoint` must stay on the SAME source line so that
+      # `loc.lineno + 1` points at this method's next *unexecuted* line (`self`).
+      # The oneshot fires there as `debugger` returns and frame-skipping then
+      # shows the user's frame. Don't split that statement across lines.
+      if defined?(::DEBUGGER__::JRUBY_JVMTI_TIER) && ::DEBUGGER__::JRUBY_JVMTI_TIER
+        # The JVMTI tier has no `--debug` :line TracePoint, so the trampoline-and-
+        # frame-skip trick can't work: this method's source file is interpreted,
+        # so a oneshot there never binds. Target the user's frame directly --
+        # `caller_locations(up_level + 1, 1)` skips this frame to the actual
+        # `binding.break` / `debugger` call site -- and set the oneshot on its
+        # next line so it fires when control returns there. The real caller
+        # binding stashed above is injected for the top frame at the stop (see
+        # ThreadClient#suspend).
+        uloc = caller_locations(up_level + 1, 1).first
+        ::DEBUGGER__.add_line_breakpoint uloc.path, uloc.lineno + 1, oneshot: true, command: cmds
+      else
+        loc = caller_locations(up_level, 1).first; ::DEBUGGER__.add_line_breakpoint loc.path, loc.lineno + 1, oneshot: true, command: cmds
+      end
     end
     self
   end

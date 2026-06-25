@@ -401,6 +401,91 @@ module DEBUGGER__
       assert_equal 1, stops, "oneshot breakpoint should stop exactly once\n#{out}"
       assert_match(/TOTAL=30/, out, out)
     end
+
+    # `binding.break` on the JVMTI tier (#1). No `b file:line`, no `--debug`: the
+    # oneshot lands in the user's frame (the line after `binding.break`) and the
+    # real caller binding stashed by Kernel#debugger is injected for the top
+    # frame, so locals/eval/backtrace-params work even though the frame is the
+    # currently-executing (LVT-less) method.
+    BINDING_BREAK_APP = <<~APP
+      require 'debug/session'
+      DEBUGGER__.start no_sigint_hook: true, nonstop: true
+      def charge(amount, rate)
+        total = amount * rate
+        binding.break
+        total
+      end
+      puts "R=\#{charge(3, 4)}"
+    APP
+
+    def test_console_binding_break_stops_with_locals
+      out = run_console(BINDING_BREAK_APP, ['p total', 'info locals', 'bt', 'c'])
+      assert_match(/#0\s+.*charge.*at .*:6/, out, "binding.break should stop at the user frame\n#{out}")
+      assert_match(/=>\s*12\b/, out, "p total should read the stashed binding (12)\n#{out}")
+      assert_match(/total = 12/, out, "info locals should list the frame's locals\n#{out}")
+      assert_match(/#charge\(amount=3, rate=4\)/, out, "backtrace should show parameter values\n#{out}")
+      assert_match(/R=12/, out, out)
+    end
+
+    # `binding.b(do:)` runs its command at the stop and auto-continues.
+    def test_console_binding_break_do_command
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        def calc(a)
+          y = a * 2
+          binding.b(do: "p y")
+          y
+        end
+        puts "R=\#{calc(5)}"
+      APP
+      out = run_console(app, [])
+      assert_match(/=>\s*10\b/, out, "do: command should print y=10\n#{out}")
+      assert_match(/R=10/, out, out)
+    end
+
+    # `binding.break` inside a loop re-arms its oneshot and stops on each call.
+    def test_console_binding_break_refires_in_loop
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        def f(i)
+          v = i * 10
+          binding.break
+          v
+        end
+        2.times { |i| f(i) }
+        puts "DONE"
+      APP
+      out = run_console(app, ['p v', 'c', 'p v', 'c'])
+      assert_match(/=>\s*0\b/, out, "first hit: v=0\n#{out}")
+      assert_match(/=>\s*10\b/, out, "second hit: v=10\n#{out}")
+      assert_match(/DONE/, out, out)
+    end
+
+    # `binding.break(up_level: 1)` targets an *ancestor* frame. The stashed
+    # binding (the binding.break site) is NOT injected then -- it's the wrong
+    # frame -- so the ancestor frame's locals come from the agent instead.
+    def test_console_binding_break_up_level
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        def inner(b)
+          binding.break(up_level: 1)
+          b
+        end
+        def outer(a)
+          z = a + 100
+          inner(a * 2)
+          z
+        end
+        puts "R=\#{outer(5)}"
+      APP
+      out = run_console(app, ['p z', 'c'])
+      assert_match(/#0\s+.*outer.*at .*:10/, out, "up_level:1 should stop in the outer frame\n#{out}")
+      assert_match(/=>\s*105\b/, out, "outer frame local z should read 105\n#{out}")
+      assert_match(/R=105/, out, out)
+    end
   end
 
   # ---- Negative tests --------------------------------------------------------
