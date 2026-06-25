@@ -369,6 +369,31 @@ module DEBUGGER__
       assert_match(/#outer\(n=5\)/, out, "outer frame should show n=5\n#{out}")
     end
 
+    # An optional/keyword parameter the caller omits holds JRuby's UndefinedValue
+    # sentinel in its slot; inspecting it throws. AgentBridge.onLocal drops it, so
+    # the backtrace and `info locals` show only the bound params/locals cleanly
+    # (#2). The passed args still render with their values.
+    def test_console_optional_keyword_not_passed_is_omitted
+      app = <<~APP
+        require 'debug/session'
+        DEBUGGER__.start no_sigint_hook: true, nonstop: true
+        def kinds(a, b = 2, k:, kk: 9)
+          marker = a
+          marker
+        end
+        DEBUGGER__::SESSION.add_line_breakpoint(__FILE__, 5)
+        puts "R=\#{kinds(1, 20, k: 7)}"
+      APP
+      out = run_console(app, %w[bt info\ locals c])
+      assert_match(/#kinds\(a=1, b=20, k=7\)/, out,
+                   "passed params should render; the omitted kw `kk` must not appear\n#{out}")
+      assert_match(/a = 1/, out, "info locals should list the bound params\n#{out}")
+      assert_match(/k = 7/, out, "info locals should list the passed keyword\n#{out}")
+      refute_match(/UndefinedValue|kk\s*=/, out,
+                   "the unpassed keyword's sentinel must be dropped, not inspected\n#{out}")
+      assert_match(/R=1/, out, out)
+    end
+
     # A method/loop app for conditional + oneshot breakpoints.
     LOOP_APP = <<~APP
       require 'debug/session'

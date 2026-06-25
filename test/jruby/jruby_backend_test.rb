@@ -3,6 +3,7 @@
 require 'test/unit'
 require 'rbconfig'
 require 'tempfile'
+require 'tmpdir'
 require 'timeout'
 
 # Tests for the JRuby native backend of debug.rb.
@@ -232,6 +233,68 @@ module DEBUGGER__
         end
         out
       end
+    end
+  end
+
+  # ---- Unit tests: prebuilt agent packaging/resolution (#4) -------------------
+  # Pure logic -- no agent build, no JDK needed -- so these run anywhere on JRuby.
+  class JRubyAgentBuilderTest < Test::Unit::TestCase
+    def setup
+      omit 'JRuby-only tests' unless JRUBY
+      require 'debug/jruby/agent_builder'
+      @b = DEBUGGER__::JVMTI::AgentBuilder
+    end
+
+    def test_ext_matches_os
+      assert_equal(@b.darwin? ? 'dylib' : 'so', @b.ext)
+    end
+
+    def test_platform_slug_shape
+      assert_match(/\A[\w.]+-[\w.]+\z/, @b.platform_slug,
+                   "platform_slug should be <arch>-<os>: #{@b.platform_slug}")
+      assert_equal "libdebug_jvmti-#{@b.platform_slug}.#{@b.ext}", @b.platform_libname
+    end
+
+    def test_arch_and_os_slugs_normalized
+      assert_includes %w[aarch64 x86_64 x86], @b.arch_slug if RbConfig::CONFIG['host_cpu'] =~ /arm64|aarch64|x86_64|amd64|x86|i[3-6]86/
+      assert_includes %w[darwin linux windows], @b.os_slug if RbConfig::CONFIG['host_os'] =~ /darwin|linux|mswin|mingw|cygwin/
+    end
+
+    # The platform-specific binary shipped next to the gem (lib/debug) is
+    # preferred over a tmp/ build and over the legacy generic name.
+    def test_search_paths_ordering
+      with_env('RUBY_DEBUG_JVMTI_AGENT', nil) do
+        paths = @b.search_paths
+        plat_lib = paths.index { |p| p.end_with?("lib/debug/#{@b.platform_libname}") }
+        plat_tmp = paths.index { |p| p.end_with?("tmp/#{@b.platform_libname}") }
+        gen_lib  = paths.index { |p| p.end_with?("lib/debug/libdebug_jvmti.#{@b.ext}") }
+        assert plat_lib, "shipped platform binary should be a candidate: #{paths.inspect}"
+        assert plat_lib < plat_tmp, "lib/debug platform binary should outrank tmp/: #{paths.inspect}"
+        assert plat_lib < gen_lib,  "platform-specific should outrank the generic name: #{paths.inspect}"
+      end
+    end
+
+    # An explicit RUBY_DEBUG_JVMTI_AGENT override is the highest-precedence
+    # candidate and is the one #prebuilt returns when it exists.
+    def test_env_override_takes_precedence
+      Dir.mktmpdir('agent_env') do |dir|
+        f = File.join(dir, 'custom_agent.so')
+        File.write(f, '')
+        with_env('RUBY_DEBUG_JVMTI_AGENT', f) do
+          assert_equal f, @b.search_paths.first
+          assert_equal f, @b.prebuilt
+        end
+      end
+    end
+
+    private
+
+    def with_env(key, val)
+      old = ENV[key]
+      val.nil? ? ENV.delete(key) : ENV[key] = val
+      yield
+    ensure
+      old.nil? ? ENV.delete(key) : ENV[key] = old
     end
   end
 end

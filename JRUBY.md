@@ -106,14 +106,25 @@ Build and run:
 $ rdbg your_script.rb             # zero-config: builds + loads the agent on JRuby
 ```
 
-On JRuby, `rdbg` resolves the agent via `DEBUGGER__::JVMTI::AgentBuilder`: a
-prebuilt one (next to `lib/debug/`, in `tmp/`, or `RUBY_DEBUG_JVMTI_AGENT`), a
-previously-cached build (`$XDG_CACHE_HOME/debug/`), or it **builds it on demand**
-from the source shipped in the gem (needs a C++ compiler + a JDK with `jvmti.h`).
-It then relaunches with `-J-agentpath:… -Xjit.threshold=0` (the latter
-force-compiles Ruby methods so they carry JVM line/local tables). If the agent
-can't be built, `rdbg` falls back to the TracePoint tier and adds `--debug`
-automatically. To prebuild explicitly: `jruby -S rake compile_agent`.
+On JRuby, `rdbg` resolves the agent via `DEBUGGER__::JVMTI::AgentBuilder`
+(`#search_paths` is the ordered candidate list): an explicit
+`RUBY_DEBUG_JVMTI_AGENT`, a **prebuilt binary shipped in the gem for this OS/arch**
+(`lib/debug/libdebug_jvmti-<arch>-<os>.<ext>`, produced by the release CI matrix),
+a local `tmp/` build, a previously-cached build (`$XDG_CACHE_HOME/debug/`), or it
+**builds it on demand** from the source shipped in the gem (needs a C++ compiler +
+a JDK with `jvmti.h`). It then relaunches with `-J-agentpath:… -Xjit.threshold=0`
+(the latter force-compiles Ruby methods so they carry JVM line/local tables). If
+the agent can't be made available, `rdbg` falls back to the TracePoint tier and
+adds `--debug` automatically. To prebuild for local use: `jruby -S rake
+compile_agent`; to build the packaged, platform-named binary the gem ships:
+`jruby -S rake package_agent`.
+
+The arch/OS slug (`AgentBuilder.platform_slug`, e.g. `aarch64-darwin`) comes from
+`host_cpu`/`host_os`, which mirror the JVM's `os.arch`/OS — exactly what the agent
+must match, since it loads into that JVM (so a JRuby under Rosetta resolves the
+`x86_64` agent). The release CI matrix (`.github/workflows/jruby.yml`) runs `rake
+package_agent` on each target and uploads the binary; a release gathers them into
+`lib/debug/` and `debug.gemspec` bundles any present into the `java`-platform gem.
 
 JVMTI-tier limitations: lines in **interpreted** code (small/required-file
 methods JRuby never compiles to JVM bytecode) have no JVM location, so a
@@ -125,8 +136,8 @@ to a local via `eval` does not propagate to the real frame (reads work).
 Conditional and oneshot (`tbreak`) breakpoints and `pre`/`do` commands work for
 **method**-level lines; a breakpoint inside a **block** maps to the block's
 enclosing line and block parameters are not captured, so block-local conditions
-don't evaluate (use a method-level line). Stop-the-world for other threads and
-per-platform agent packaging are not yet done (M6.4–M6.5).
+don't evaluate (use a method-level line). Stop-the-world for other threads is not
+yet done (M6.4).
 
 ### DAP / VS Code
 
@@ -255,20 +266,28 @@ demonstrates the native Java path and provides a native `frame_depth`.
 
 `debug.gemspec` builds a `java`-platform gem (no C extension, ships the jar) when
 `RUBY_PLATFORM == 'java'` or `BUILD_JAVA_GEM` is set, and the normal C-extension
-gem otherwise.
+gem otherwise. The `java` gem also bundles any prebuilt JVMTI agents present as
+`lib/debug/libdebug_jvmti-*.{dylib,so}` (the release CI matrix builds them with
+`rake package_agent` and drops them there before packaging; they're gitignored so
+they're never committed). A user on a shipped OS/arch gets the JVMTI tier with no
+toolchain; everyone else falls back to build-on-demand.
 
 ## Tests
 
 `test/jruby/jruby_backend_test.rb` covers the backend surface, the engine
-capability flags, the negative cases (unsupported iseq/`:script_compiled`), and
-end-to-end console smoke tests (`binding.break`, stepping, eval, backtrace).
+capability flags, the negative cases (unsupported iseq/`:script_compiled`),
+end-to-end console smoke tests (`binding.break`, stepping, eval, backtrace), and
+the prebuilt-agent resolution logic (`AgentBuilder` platform slug + `#search_paths`
+ordering + `RUBY_DEBUG_JVMTI_AGENT` precedence).
 
 `test/jruby/jvmti_test.rb` covers the JVMTI tier: the control channel
 (dynamic/pending breakpoints, locals, outer-frame locals, step into/over,
 multiple/removed breakpoints, `Frame#binding` eval), **console integration**
 (`b file:line` -> stop -> `bt`/`p`/`frame N; p <outer_local>`/`s`/`c`),
 **`binding.break`** (stop with locals/`info locals`/backtrace params, `do:`
-command, re-firing in a loop, and `up_level`), and negative cases (agent-absent
+command, re-firing in a loop, and `up_level`), backtrace parameter values
+(including an omitted optional keyword being dropped, not shown as the
+`UndefinedValue` sentinel), and negative cases (agent-absent
 graceful degradation, unknown breakpoint id,
 dead-line breakpoint, interpreted-line reported unbound, contained handler
 exception, line validation). It self-builds the agent and omits when JRuby/JDK
@@ -285,8 +304,16 @@ These files are omitted on non-JRuby engines.
 ```console
 $ jruby -S rake compile          # debug.jar
 $ jruby -S rake compile_agent    # native JVMTI agent (optional; needs a JDK)
-$ jruby -S rake test_jruby       # runs both test files
+$ jruby -S rake package_agent    # platform-named agent for the gem (CI release)
+$ jruby -S rake test_jruby       # runs the JRuby test files
 ```
+
+`.github/workflows/jruby.yml` runs three jobs on every push/PR: **test** (the
+matrix above × {ubuntu, macos} — `rake test_jruby`, including the DAP/CDP front-end
+tests), **package-agent** (builds + uploads the per-OS/arch agent and asserts it
+resolves via `AgentBuilder.prebuilt`), and **build-on-demand-smoke** (a clean tree
+with no prebuilt agent, so `rdbg` must compile it from source, then drives a real
+`binding.break` session end-to-end — the `install → build → debug` path).
 
 ## Known shortcomings (JVMTI tier)
 
@@ -306,7 +333,16 @@ it. Keep them in mind before relying on the tier in a given scenario.
 * **Locals follow the JVM local-variable table's live ranges.** A variable may
   not appear before its first assignment's range; and `eval`-ing an assignment
   to a local does not propagate back to the real frame (reads work, writes
-  don't).
+  don't). An optional/keyword parameter the caller *omits* holds JRuby's internal
+  `UndefinedValue` sentinel in its slot (inspecting it throws); `AgentBridge`
+  drops it, so such a parameter is simply absent from locals and the backtrace
+  rather than shown — like an unbound local on CRuby.
+* **Backtrace parameter values at method entry / for blocks.** `Klass#meth(arg=val)`
+  is derived from the JVMTI-captured locals (see "What works"). Two cases still
+  show no value: a stop *exactly at the `def` line* (the prologue hasn't copied
+  the incoming args into their slots yet, so they aren't live) and **block**
+  parameters (a block stop maps to the enclosing method frame; see above).
+  Method **body**-line stops show all passed parameters.
 * **No stop-the-world.** Other threads keep running while one thread is stopped
   (see the M6.4 investigation below).
 * **`binding.break` stepping caveat.** `binding.break` / `binding.b` now stop on

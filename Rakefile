@@ -22,6 +22,8 @@ if RUBY_ENGINE == "jruby"
 
   require_relative "lib/debug/jruby/agent_builder"
   AGENT_LIB = "tmp/libdebug_jvmti.#{DEBUGGER__::JVMTI::AgentBuilder.ext}"
+  # Platform-named binary shipped in the gem (lib/debug/libdebug_jvmti-<arch>-<os>.<ext>).
+  PACKAGED_AGENT = "lib/debug/#{DEBUGGER__::JVMTI::AgentBuilder.platform_libname}"
 
   desc "Compile the native JVMTI agent (#{AGENT_LIB}); needs a C++ compiler + JDK headers"
   task :compile_agent do
@@ -33,10 +35,21 @@ if RUBY_ENGINE == "jruby"
     end
   end
 
+  desc "Build the platform-specific agent into #{PACKAGED_AGENT} for packaging (CI release matrix)"
+  task :package_agent do
+    if DEBUGGER__::JVMTI::AgentBuilder.build(PACKAGED_AGENT)
+      puts "#{PACKAGED_AGENT} built."
+    else
+      abort "Could not build the JVMTI agent for packaging (need a C++ compiler " \
+            "and a JDK with jvmti.h; set JAVA_HOME to a JDK)."
+    end
+  end
+
   desc "Remove the built Java extension"
   task :clobber do
     rm_f DEBUG_JAR
     rm_f AGENT_LIB
+    rm_f FileList["lib/debug/libdebug_jvmti-*.dylib", "lib/debug/libdebug_jvmti-*.so"]
     rm_rf "tmp/java_classes"
   end
 

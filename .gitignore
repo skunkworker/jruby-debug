@@ -10,6 +10,10 @@
 /Gemfile.lock
 /lib/debug/debug.so
 /lib/debug/debug.jar
+# Prebuilt JVMTI agents are produced by the release CI matrix at package time and
+# bundled into the java gem; never commit the binaries themselves.
+/lib/debug/libdebug_jvmti-*.dylib
+/lib/debug/libdebug_jvmti-*.so
 .ruby-version
 /debugAdapterProtocol.json
 /chromeDevToolsProtocol.json

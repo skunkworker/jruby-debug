@@ -31,11 +31,15 @@ Gem::Specification.new do |spec|
   # instead and build it with the `java`-platform gem. Set BUILD_JAVA_GEM to
   # produce the java-platform gem from any engine. The optional native JVMTI
   # agent ships as source (ext/debug/jvmti/) and is built on demand by
-  # DEBUGGER__::JVMTI::AgentBuilder (see exe/rdbg / JRUBY.md), so no per-platform
-  # binary is packaged.
+  # DEBUGGER__::JVMTI::AgentBuilder (see exe/rdbg / JRUBY.md). The release CI
+  # matrix additionally drops prebuilt per-OS/arch agents
+  # (lib/debug/libdebug_jvmti-<arch>-<os>.{dylib,so}) into the build tree; any
+  # present are bundled so a toolchain-free `gem install` still gets the JVMTI
+  # tier, with build-on-demand as the fallback for unshipped platforms.
   if RUBY_PLATFORM == 'java' || ENV['BUILD_JAVA_GEM']
     spec.platform   = 'java'
     spec.files     += ['lib/debug/debug.jar']
+    spec.files     += Dir['lib/debug/libdebug_jvmti-*.dylib', 'lib/debug/libdebug_jvmti-*.so']
   else
     spec.extensions = ['ext/debug/extconf.rb']
   end
