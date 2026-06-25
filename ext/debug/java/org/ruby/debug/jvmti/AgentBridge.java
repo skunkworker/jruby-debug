@@ -55,6 +55,11 @@ public final class AgentBridge {
 
     /** One Ruby local of the current frame: the live IRubyObject from its slot. */
     public static void onLocal(int depth, String name, Object value) {
+        // An optional/keyword parameter the caller didn't pass holds JRuby's
+        // internal UndefinedValue sentinel in its slot (not a real value). It is
+        // an IRubyObject but any Ruby dispatch on it (e.g. #inspect) throws, so
+        // drop it here -- the variable is simply "not set", as CRuby reports it.
+        if (value instanceof org.jruby.ir.operands.UndefinedValue) return;
         call("__jvmti_frame_local", depth, name, value);
     }
 
