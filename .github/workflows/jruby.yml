@@ -96,7 +96,7 @@ jobs:
           puts "OK #{b.platform_libname}"
         '
     - name: Upload agent artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: libdebug_jvmti-${{ matrix.os }}
         path: lib/debug/libdebug_jvmti-*.*
